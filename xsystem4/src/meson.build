@@ -230,7 +230,7 @@ elif host_machine.subsystem() == 'ios'
         'CoreAudio', 'GameController', 'CoreMotion', 'CoreHaptics'
     ])
     xsystem4_deps += ios_frameworks
-    static_link_args = ['-ObjC']
+    static_link_args = ['-ObjC', '-lSDL2main', '-lsharpyuv']
 endif
 
 winsys = 'console'
