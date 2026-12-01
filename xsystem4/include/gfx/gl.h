@@ -18,7 +18,12 @@
 #define SYSTEM4_GFX_GL_H
 
 #ifdef USE_GLES
+#ifdef __IOS__
+#include <OpenGLES/ES3/gl.h>
+#include <OpenGLES/ES3/glext.h>
+#else
 #include <GLES3/gl3.h>
+#endif
 #else
 #include <GL/glew.h>
 #endif

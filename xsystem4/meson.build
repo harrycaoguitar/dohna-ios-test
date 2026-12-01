@@ -17,7 +17,11 @@ if host_machine.system() == 'windows'
     static_libs = true
 endif
 
-zlib = dependency('zlib', static : static_libs)
+if host_machine.subsystem() == 'ios'
+    zlib = meson.get_compiler('c').find_library('z')
+else
+    zlib = dependency('zlib', static : static_libs)
+endif
 libm = meson.get_compiler('c').find_library('m', required: false)
 sdl2 = dependency('sdl2', static : static_libs)
 ft2 = dependency('freetype2', static : static_libs)
@@ -33,14 +37,19 @@ avformat = dependency('libavformat', required: false, static : static_libs)
 avutil = dependency('libavutil', version : '>=57.28.100', required: false, static : static_libs)
 swscale = dependency('libswscale', required: false, static : static_libs)
 
-gles = dependency('glesv2', version : '>=3', required: get_option('opengles'))
-if gles.found()
-    gl_deps = [gles]
+if host_machine.subsystem() == 'ios'
+    gl_deps = []
     add_project_arguments('-DUSE_GLES', language : 'c')
 else
-    gl = dependency('GL')
-    glew = dependency('glew')
-    gl_deps = [gl, glew]
+    gles = dependency('glesv2', version : '>=3', required: get_option('opengles'))
+    if gles.found()
+        gl_deps = [gles]
+        add_project_arguments('-DUSE_GLES', language : 'c')
+    else
+        gl = dependency('GL')
+        glew = dependency('glew')
+        gl_deps = [gl, glew]
+    endif
 endif
 
 chibi = dependency('chibi-scheme', required : false, static : static_libs)

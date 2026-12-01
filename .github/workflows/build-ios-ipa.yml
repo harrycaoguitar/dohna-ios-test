@@ -33,6 +33,7 @@ jobs:
 
           COMMON_CMAKE_ARGS=(
             -DCMAKE_SYSTEM_NAME=iOS
+            -DCMAKE_SYSTEM_PROCESSOR=arm64
             -DCMAKE_OSX_ARCHITECTURES=arm64
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
             -DCMAKE_OSX_SYSROOT="$SDK_PATH"
@@ -63,7 +64,7 @@ jobs:
 
           # 5. libjpeg-turbo
           git clone --depth 1 --branch 3.0.4 https://github.com/libjpeg-turbo/libjpeg-turbo.git
-          cmake -S libjpeg-turbo -B build-jpeg "${COMMON_CMAKE_ARGS[@]}" -DENABLE_SHARED=OFF -DWITH_TURBOJPEG=ON
+          cmake -S libjpeg-turbo -B build-jpeg "${COMMON_CMAKE_ARGS[@]}" -DENABLE_SHARED=OFF -DWITH_TURBOJPEG=ON -DWITH_TOOLS=OFF
           cmake --build build-jpeg --target install -j$(sysctl -n hw.ncpu)
 
           # 6. libsndfile
