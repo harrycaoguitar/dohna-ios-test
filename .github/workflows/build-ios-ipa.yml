@@ -86,16 +86,24 @@ jobs:
           cmake -S cglm -B build-cglm "${COMMON_CMAKE_ARGS[@]}" -DCGLM_STATIC=ON -DCGLM_SHARED=OFF
           cmake --build build-cglm --target install -j$(sysctl -n hw.ncpu)
 
-          # 8. libffi (iOS arm64 static build)
-          git clone --depth 1 --branch v3.4.6 https://github.com/libffi/libffi.git
+          # 8. libffi (iOS arm64 static build, v3.5.2 fixes Xcode 16 aarch64 CFI)
+          git clone --depth 1 --branch v3.5.2 https://github.com/libffi/libffi.git
           cd libffi
           ./autogen.sh
           CC="$(xcrun --sdk iphoneos -f clang)" \
           CFLAGS="-arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0 -O2" \
-          ./configure --host=aarch64-apple-darwin --prefix="$PREFIX" --enable-static --disable-shared --disable-docs
+          gcc_cv_as_cfi_pseudo_op=no \
+          ./configure --host=aarch64-apple-darwin --prefix="$PREFIX" --enable-static --disable-shared --disable-docs --disable-exec-static-tramp
           make -j$(sysctl -n hw.ncpu)
           make install
           cd ..
+
+      - name: Save iOS arm64 static dependencies cache immediately
+        if: steps.cache-ios-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ios-deps
+          key: ios-arm64-deps-v1-${{ runner.os }}
 
       - name: Patch xsystem4 entry point for iOS launcher
         run: |
