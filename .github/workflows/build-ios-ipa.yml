@@ -7,12 +7,19 @@ on:
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout workspace
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Cache iOS arm64 static dependencies
+        id: cache-ios-deps
+        uses: actions/cache@v4
+        with:
+          path: ios-deps
+          key: ios-arm64-deps-v1-${{ runner.os }}
 
       - name: Install build tools (Meson / Ninja / CMake / Flex / Bison)
         run: |
@@ -24,6 +31,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Build iOS arm64 static dependencies (SDL2 / FreeType / libpng / libwebp / libjpeg-turbo / libsndfile / libffi / cglm)
+        if: steps.cache-ios-deps.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
