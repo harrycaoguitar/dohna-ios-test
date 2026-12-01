@@ -113,6 +113,15 @@ jobs:
       - name: Compile xsystem4 + iOS launcher & Package unsigned IPA
         run: |
           set -euo pipefail
+          # 为 freetype2.pc / libpng.pc 生成指向 iOS SDK 原生 libz 的 zlib.pc
+          mkdir -p "$PWD/ios-deps/lib/pkgconfig"
+          cat > "$PWD/ios-deps/lib/pkgconfig/zlib.pc" <<'EOF'
+          Name: zlib
+          Description: Apple iOS SDK zlib
+          Version: 1.2.12
+          Libs: -lz
+          EOF
+
           export PKG_CONFIG_PATH="$PWD/ios-deps/lib/pkgconfig"
           export PKG_CONFIG_LIBDIR="$PWD/ios-deps/lib/pkgconfig"
 
