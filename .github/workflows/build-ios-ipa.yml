@@ -113,6 +113,8 @@ jobs:
       - name: Compile xsystem4 + iOS launcher & Package unsigned IPA
         run: |
           set -euo pipefail
+          # 使用 Homebrew 的新版 bison 3.x / flex，避开 macOS 自带的远古 bison 2.3
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
           # 为 freetype2.pc / libpng.pc 生成指向 iOS SDK 原生 libz 的 zlib.pc
           mkdir -p "$PWD/ios-deps/lib/pkgconfig"
           cat > "$PWD/ios-deps/lib/pkgconfig/zlib.pc" <<'EOF'
