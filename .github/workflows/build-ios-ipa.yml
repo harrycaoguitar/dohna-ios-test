@@ -2,10 +2,12 @@ name: Build xsystem4 iPad IPA (Unsigned)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout workspace
         uses: actions/checkout@v4
