@@ -10,6 +10,7 @@ pkg-config = 'pkg-config'
 c_args = ['-arch', 'arm64', '-mios-version-min=15.0', '-DUSE_GLES', '-D__IOS__']
 c_link_args = ['-arch', 'arm64', '-mios-version-min=15.0']
 objc_args = ['-arch', 'arm64', '-mios-version-min=15.0', '-fobjc-arc']
+objc_link_args = ['-arch', 'arm64', '-mios-version-min=15.0']
 
 [host_machine]
 system = 'darwin'
