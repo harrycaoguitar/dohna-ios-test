@@ -117,7 +117,7 @@ static void heap_double_free(int32_t slot)
 
 void heap_ref(int32_t slot)
 {
-	if (slot == -1)
+	if (slot <= 0 || (size_t)slot >= heap_size)
 		return;
 	heap[slot].ref++;
 #ifdef DEBUG_HEAP
@@ -127,9 +127,15 @@ void heap_ref(int32_t slot)
 
 void heap_unref(int slot)
 {
+	if (slot <= 0 || (size_t)slot >= heap_size)
+		return;
 	if (unlikely(heap[slot].ref <= 0)) {
 		heap_double_free(slot);
+#ifdef ALLOW_HLL_STUBS
+		return;
+#else
 		VM_ERROR("double free");
+#endif
 	}
 	if (heap[slot].ref > 1) {
 #ifdef DEBUG_HEAP

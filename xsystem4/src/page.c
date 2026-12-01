@@ -87,8 +87,12 @@ union vm_value variable_initval(enum ain_data_type type)
 		return (union vm_value) { .i = slot };
 	case AIN_STRUCT:
 	case AIN_REF_TYPE:
+	case AIN_WRAP:
+	case AIN_OPTION:
+	case AIN_IFACE:
 		return (union vm_value) { .i = -1 };
 	case AIN_ARRAY_TYPE:
+	case AIN_ARRAY:
 	case AIN_DELEGATE:
 		slot = heap_alloc_slot(VM_PAGE);
 		heap_set_page(slot, NULL);
@@ -105,6 +109,7 @@ void variable_fini(union vm_value v, enum ain_data_type type, bool call_dtor)
 	case AIN_STRUCT:
 	case AIN_DELEGATE:
 	case AIN_ARRAY_TYPE:
+	case AIN_ARRAY:
 	case AIN_REF_TYPE:
 		if (v.i == -1)
 			break;
@@ -227,6 +232,21 @@ struct page *copy_page(struct page *src)
 	return dst;
 }
 
+static enum ain_data_type elem_to_array_type(struct ain_type *t)
+{
+	if (!t || !t->array_type)
+		return AIN_ARRAY_INT;
+	switch (t->array_type->data) {
+	case AIN_STRUCT: return AIN_ARRAY_STRUCT;
+	case AIN_STRING: return AIN_ARRAY_STRING;
+	case AIN_FLOAT:  return AIN_ARRAY_FLOAT;
+	case AIN_BOOL:   return AIN_ARRAY_BOOL;
+	case AIN_LONG_INT: return AIN_ARRAY_LONG_INT;
+	case AIN_DELEGATE: return AIN_ARRAY_DELEGATE;
+	default: return AIN_ARRAY_INT;
+	}
+}
+
 int alloc_struct(int no)
 {
 	struct ain_struct *s = &ain->structures[no];
@@ -235,6 +255,13 @@ int alloc_struct(int no)
 	for (int i = 0; i < s->nr_members; i++) {
 		if (s->members[i].type.data == AIN_STRUCT) {
 			heap[slot].page->values[i].i = alloc_struct(s->members[i].type.struc);
+		} else if (s->members[i].type.data == AIN_ARRAY) {
+			int aslot = heap_alloc_slot(VM_PAGE);
+			struct page *ap = alloc_page(ARRAY_PAGE, elem_to_array_type(&s->members[i].type), 0);
+			ap->array.struct_type = s->members[i].type.struc;
+			ap->array.rank = 1;
+			heap_set_page(aslot, ap);
+			heap[slot].page->values[i].i = aslot;
 		} else {
 			heap[slot].page->values[i] = variable_initval(s->members[i].type.data);
 		}

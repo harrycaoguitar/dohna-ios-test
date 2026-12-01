@@ -113,7 +113,7 @@ void vm_call(int fno, int struct_page);
 int vm_time(void);
 void vm_sleep(int ms);
 
-void hll_call(int libno, int fno);
+void hll_call(int libno, int fno, int type_arg);
 bool library_exists(int libno);
 bool library_function_exists(int libno, int fno);
 void init_libraries(void);

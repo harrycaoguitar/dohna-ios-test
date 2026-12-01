@@ -80,10 +80,9 @@ int SDL_main(int argc, char *argv[]) {
             "xsystem4-ipad",
             "--encoding",
             "gbk",
-            "--no-save-compression",
             (char *)gameDir.UTF8String,
             NULL
         };
-        return xsystem4_main(5, x4_argv);
+        return xsystem4_main(4, x4_argv);
     }
 }

@@ -21,6 +21,8 @@
 #include <math.h>
 #include <time.h>
 #include <setjmp.h>
+#include <signal.h>
+#include <unistd.h>
 #include <assert.h>
 #include <SDL.h> // for system.MsgBox
 
@@ -66,6 +68,7 @@ static size_t stack_size;     // current size of the stack
 
 // Stack of function call frames
 struct function_call call_stack[4096];
+static int call_entry_sp[4096];
 int32_t call_stack_ptr = 0;
 
 struct ain *ain;
@@ -199,8 +202,8 @@ static union vm_value *stack_pop_var(void)
 	int32_t heap_index = stack_pop().i;
 	if (unlikely(!heap_index_valid(heap_index)))
 		VM_ERROR("Out of bounds heap index: %d/%d", heap_index, page_index);
-	if (unlikely(!heap[heap_index].page || page_index >= heap[heap_index].page->nr_vars))
-		VM_ERROR("Out of bounds page index: %d/%d", heap_index, page_index);
+	if (unlikely(!heap[heap_index].page || page_index < 0 || page_index >= heap[heap_index].page->nr_vars))
+		VM_ERROR("Out of bounds page index: %d/%d (nr_vars=%d)", heap_index, page_index, heap[heap_index].page ? heap[heap_index].page->nr_vars : -1);
 	return &heap[heap_index].page->values[page_index];
 }
 
@@ -210,8 +213,8 @@ union vm_value *stack_peek_var(void)
 	int32_t heap_index = stack_peek(1).i;
 	if (unlikely(!heap_index_valid(heap_index)))
 		VM_ERROR("Out of bounds heap index: %d/%d", heap_index, page_index);
-	if (unlikely(!heap[heap_index].page || page_index >= heap[heap_index].page->nr_vars))
-		VM_ERROR("Out of bounds page index: %d/%d", heap_index, page_index);
+	if (unlikely(!heap[heap_index].page || page_index < 0 || page_index >= heap[heap_index].page->nr_vars))
+		VM_ERROR("Out of bounds page index: %d/%d (nr_vars=%d)", heap_index, page_index, heap[heap_index].page ? heap[heap_index].page->nr_vars : -1);
 	return &heap[heap_index].page->values[page_index];
 }
 
@@ -411,6 +414,7 @@ static void function_call(int fno, int return_address)
 			break;
 		}
 	}
+	call_entry_sp[call_stack_ptr - 1] = stack_ptr;
 }
 
 static void method_call(int fno, int return_address)
@@ -419,6 +423,7 @@ static void method_call(int fno, int return_address)
 	int struct_page = stack_pop().i;
 	set_struct_page(struct_page);
 	heap[call_stack[call_stack_ptr-1].page_slot].page->local.struct_ptr = struct_page;
+	call_entry_sp[call_stack_ptr - 1] = stack_ptr;
 }
 
 static void vm_execute(void);
@@ -480,6 +485,7 @@ static void delegate_call(int dg_no, int return_address)
 void vm_call(int fno, int struct_page)
 {
 	size_t saved_ip = instr_ptr;
+	int saved_sp = stack_ptr;
 	if (struct_page < 0) {
 		function_call(fno, VM_RETURN);
 	} else {
@@ -487,13 +493,25 @@ void vm_call(int fno, int struct_page)
 		method_call(fno, VM_RETURN);
 	}
 	vm_execute();
+	if (stack_ptr != saved_sp) {
+		WARNING("[VM-CALL-DELTA] fn=%s (%d) sp_before=%d sp_after=%d delta=%d",
+			ain->functions[fno].name, fno, saved_sp, stack_ptr, stack_ptr - saved_sp);
+	}
 	instr_ptr = saved_ip;
 }
 
 static void function_return(void)
 {
-	unref_call_frame(&call_stack[call_stack_ptr-1]);
-	instr_ptr = call_stack[call_stack_ptr-1].return_address;
+	int idx = call_stack_ptr - 1;
+	struct ain_function *f = &ain->functions[call_stack[idx].fno];
+	int expected = (f->return_type.data == AIN_VOID) ? 0 : 1;
+	int delta = stack_ptr - call_entry_sp[idx];
+	if (delta != expected) {
+		WARNING("[RET-DELTA] fn=%s ret_type=%d expected=%d actual_delta=%d (entry_sp=%d cur_sp=%d)",
+			f->name, f->return_type.data, expected, delta, call_entry_sp[idx], stack_ptr);
+	}
+	unref_call_frame(&call_stack[idx]);
+	instr_ptr = call_stack[idx].return_address;
 	call_stack_ptr--;
 }
 
@@ -989,8 +1007,33 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case NEW: {
 		union vm_value v;
-		create_struct(stack_pop().i, &v);
-		stack_push(v);
+		if (AIN_VERSION_GTE(ain, 11, 0)) {
+			int struct_type = get_argument(0);
+			int ctor = get_argument(1);
+			if (ctor < 0) {
+				create_struct(struct_type, &v);
+				stack_push(v);
+			} else {
+				// Allocate struct page (including nested struct/array members), then invoke explicit ctor
+				int slot = alloc_struct(struct_type);
+				v.i = slot;
+				// Insert struct_page TWICE below constructor arguments:
+				// once as return value of NEW, once as `this` for method_call
+				int nr_args = ain->functions[ctor].nr_args;
+				stack_push(0);
+				stack_push(0);
+				for (int i = stack_ptr - 1; i > stack_ptr - 1 - nr_args; i--) {
+					stack[i] = stack[i - 2];
+				}
+				stack[stack_ptr - 2 - nr_args].i = slot;
+				stack[stack_ptr - 1 - nr_args].i = slot;
+				method_call(ctor, instr_ptr + instruction_width(NEW));
+				return CALLMETHOD; // ip_inc == 0, do not advance past ctor entry!
+			}
+		} else {
+			create_struct(stack_pop().i, &v);
+			stack_push(v);
+		}
 		break;
 	}
 	case CHECKUDO:
@@ -1005,7 +1048,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	case OBJSWAP: {
-		stack_pop(); // type
+		if (!AIN_VERSION_GTE(ain, 11, 0))
+			stack_pop(); // type
 		union vm_value *b = stack_pop_var();
 		union vm_value *a = stack_pop_var();
 		union vm_value tmp = *a;
@@ -1026,11 +1070,29 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	case CALLMETHOD: {
-		method_call(get_argument(0), instr_ptr + instruction_width(CALLMETHOD));
+		if (AIN_VERSION_GTE(ain, 11, 0)) {
+			int nr_args = get_argument(0);
+			int fno_idx = stack_ptr - 1 - nr_args;
+			if (fno_idx < 0)
+				VM_ERROR("CALLMETHOD stack underflow: sp=%d nr_args=%d", stack_ptr, nr_args);
+			int fno = stack[fno_idx].i;
+			if (fno < 0 || fno >= ain->nr_functions)
+				VM_ERROR("CALLMETHOD invalid fno=%d (nr_args=%d, sp=%d)", fno, nr_args, stack_ptr);
+			if (ain->functions[fno].nr_args != nr_args) {
+				WARNING("[CALLMETHOD-MISMATCH] fn=%s f->nr_args=%d op_nr_args=%d", ain->functions[fno].name, ain->functions[fno].nr_args, nr_args);
+			}
+			for (int i = fno_idx; i < stack_ptr - 1; i++) {
+				stack[i] = stack[i + 1];
+			}
+			stack_ptr--;
+			method_call(fno, instr_ptr + instruction_width(CALLMETHOD));
+		} else {
+			method_call(get_argument(0), instr_ptr + instruction_width(CALLMETHOD));
+		}
 		break;
 	}
 	case CALLHLL: {
-		hll_call(get_argument(0), get_argument(1));
+		hll_call(get_argument(0), get_argument(1), AIN_VERSION_GTE(ain, 11, 0) ? get_argument(2) : 0);
 		break;
 	}
 	case RETURN: {
@@ -2361,6 +2423,104 @@ static enum opcode execute_instruction(enum opcode opcode)
 		heap_unref(str);
 		break;
 	}
+	// -- AIN v14 extended opcodes ---
+	case X_DUP: {
+		int n = get_argument(0);
+		int base = stack_ptr - n;
+		for (int i = 0; i < n; i++) {
+			stack_push(stack[base + i]);
+		}
+		break;
+	}
+	case X_MOV: {
+		int total = get_argument(0);
+		int count = get_argument(1);
+		if (total > 0 && count > 0 && count < total && total <= 512) {
+			union vm_value tmp[512];
+			int base = stack_ptr - total;
+			int split = total - count;
+			for (int i = 0; i < count; i++)
+				tmp[i] = stack[base + split + i];
+			for (int i = 0; i < split; i++)
+				tmp[count + i] = stack[base + i];
+			for (int i = 0; i < total; i++)
+				stack[base + i] = tmp[i];
+		}
+		break;
+	}
+	case X_REF: {
+		int n = get_argument(0);
+		union vm_value *ref = stack_pop_var();
+		for (int i = 0; i < n; i++) {
+			stack_push(ref[i]);
+		}
+		break;
+	}
+	case X_ASSIGN: {
+		int n = get_argument(0);
+		if (n < 0 || n > 512)
+			VM_ERROR("X_ASSIGN invalid count: %d", n);
+		union vm_value vals[512];
+		for (int i = n - 1; i >= 0; i--) {
+			vals[i] = stack_pop();
+		}
+		union vm_value *ref = stack_pop_var();
+		for (int i = 0; i < n; i++) {
+			ref[i] = vals[i];
+			stack_push(vals[i]);
+		}
+		break;
+	}
+	case X_A_SIZE: {
+		int slot = stack_pop().i;
+		struct page *p = slot >= 0 ? heap_get_page(slot) : NULL;
+		stack_push(p ? p->nr_vars : 0);
+		break;
+	}
+	case X_A_INIT: {
+		union vm_value dim = stack_pop();
+		int32_t varno = stack_peek(0).i;
+		int32_t pageno = stack_peek(1).i;
+		union vm_value *var = stack_pop_var();
+		int st = -1;
+		enum ain_data_type dt = AIN_ARRAY_INT;
+		if (heap_index_valid(pageno) && heap[pageno].page) {
+			struct page *owner = heap[pageno].page;
+			struct ain_type *t = NULL;
+			if (owner->type == STRUCT_PAGE && owner->index >= 0 && owner->index < ain->nr_structures && varno < ain->structures[owner->index].nr_members)
+				t = &ain->structures[owner->index].members[varno].type;
+			else if (owner->type == GLOBAL_PAGE && varno < ain->nr_globals)
+				t = &ain->globals[varno].type;
+			else if (owner->type == LOCAL_PAGE && owner->index >= 0 && owner->index < ain->nr_functions && varno < ain->functions[owner->index].nr_vars)
+				t = &ain->functions[owner->index].vars[varno].type;
+			if (t) {
+				st = t->struc;
+				if (t->array_type) {
+					switch (t->array_type->data) {
+					case AIN_STRUCT: dt = AIN_ARRAY_STRUCT; break;
+					case AIN_STRING: dt = AIN_ARRAY_STRING; break;
+					case AIN_FLOAT:  dt = AIN_ARRAY_FLOAT; break;
+					case AIN_BOOL:   dt = AIN_ARRAY_BOOL; break;
+					case AIN_LONG_INT: dt = AIN_ARRAY_LONG_INT; break;
+					case AIN_DELEGATE: dt = AIN_ARRAY_DELEGATE; break;
+					default: dt = AIN_ARRAY_INT; break;
+					}
+				}
+			}
+		}
+		int slot = heap_alloc_slot(VM_PAGE);
+		if (dim.i > 0) {
+			heap_set_page(slot, alloc_array(1, &dim, dt, st, true));
+		} else {
+			struct page *ap = alloc_page(ARRAY_PAGE, dt, 0);
+			ap->array.struct_type = st;
+			ap->array.rank = 1;
+			heap_set_page(slot, ap);
+		}
+		var[0].i = slot;
+		stack_push(slot);
+		break;
+	}
 	// -- NOOPs ---
 	case FUNC:
 		break;
@@ -2436,8 +2596,45 @@ _Noreturn void vm_reset(void)
 	longjmp(reset_buf, 1);
 }
 
+static void dump_vm_crash(void)
+{
+	fprintf(stderr, "\n[CRASH] ip=0x%zX opcode=%s sp=%d csp=%d\n",
+		instr_ptr, current_instruction_name(), stack_ptr, call_stack_ptr);
+	for (int i = call_stack_ptr - 1; i >= 0 && i >= call_stack_ptr - 12; i--) {
+		int fno = call_stack[i].fno;
+		const char *name = (fno >= 0 && fno < ain->nr_functions) ? ain->functions[fno].name : "???";
+		fprintf(stderr, "  #%d 0x%08x in %s (fno=%d)\n", call_stack_ptr - 1 - i, call_stack[i].call_address, name, fno);
+	}
+	fflush(stderr);
+}
+
+static void vm_sigsegv_handler(int sig)
+{
+	dump_vm_crash();
+	_exit(139);
+}
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static LONG WINAPI win_crash_handler(EXCEPTION_POINTERS *ep)
+{
+	if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
+	    ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
+		fprintf(stderr, "\n[WIN-EXC] code=0x%lx addr=%p", ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress);
+		dump_vm_crash();
+		_exit(139);
+	}
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 int vm_execute_ain(struct ain *program)
 {
+	signal(SIGSEGV, vm_sigsegv_handler);
+#ifdef _WIN32
+	AddVectoredExceptionHandler(1, win_crash_handler);
+#endif
 	ain = program;
 	setjmp(reset_buf);
 

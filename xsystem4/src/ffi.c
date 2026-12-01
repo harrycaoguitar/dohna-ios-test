@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ffi.h>
+#include <SDL.h>
 #include "system4/ain.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
@@ -293,9 +294,217 @@ static void trace_hll_call(struct ain_library *lib, struct ain_hll_function *f,
 }
 #endif /* TRACE_HLL */
 
-void hll_call(int libno, int fno)
+void hll_call(int libno, int fno, int type_arg)
 {
-	struct ain_hll_function *f = &ain->libraries[libno].functions[fno];
+	struct ain_library *lib = &ain->libraries[libno];
+	struct ain_hll_function *f = &lib->functions[fno];
+
+	// AIN v14 built-in system HLL fast-path
+	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "system")) {
+		if (!strcmp(f->name, "GetTime")) {
+			stack_push((int32_t)SDL_GetTicks());
+			return;
+		}
+		if (!strcmp(f->name, "IsDebugMode")) {
+			stack_push(0);
+			return;
+		}
+		if (!strcmp(f->name, "Peek") || !strcmp(f->name, "PeekAll") || !strcmp(f->name, "LockPeek") || !strcmp(f->name, "UnlockPeek")) {
+			return;
+		}
+		if (!strcmp(f->name, "Sleep") && f->nr_arguments == 1) {
+			int ms = stack_pop().i;
+			if (ms > 0) SDL_Delay(ms);
+			return;
+		}
+		if (!strcmp(f->name, "Exit") && f->nr_arguments == 1) {
+			vm_exit(stack_pop().i);
+			return;
+		}
+		if ((!strcmp(f->name, "Error") || !strcmp(f->name, "Output")) && f->nr_arguments == 1) {
+			int s = stack_pop().i;
+			struct string *str = s >= 0 ? heap_get_string(s) : NULL;
+			if (str) {
+				char *utf = sjis2utf(str->text, str->size);
+				WARNING("[system.%s] %s", f->name, utf);
+				free(utf);
+				heap_unref(s);
+			}
+			if (f->return_type.data == AIN_STRING) {
+				int rslot = heap_alloc_slot(VM_STRING);
+				heap[rslot].s = string_ref(&EMPTY_STRING);
+				stack_push(rslot);
+			} else if (f->return_type.data != AIN_VOID) {
+				stack_push(0);
+			}
+			return;
+		}
+	}
+
+	// AIN v14 built-in generic Array HLL fast-path
+	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "Array")) {
+		if (!strcmp(f->name, "EmplaceBack") && f->nr_arguments == 1) {
+			int slot = stack_pop().i;
+			struct page *old = slot > 0 ? heap_get_page(slot) : NULL;
+			if (old && old->type != ARRAY_PAGE) old = NULL;
+			enum ain_data_type dt = old ? old->a_type : AIN_ARRAY_INT;
+			int st = old ? old->array.struct_type : -1;
+			int new_idx = old ? old->nr_vars : 0;
+			union vm_value elem = { .i = 0 };
+			if (dt == AIN_ARRAY_STRUCT && st >= 0 && st < ain->nr_structures) {
+				create_struct(st, &elem);
+			} else if (dt == AIN_ARRAY_STRING) {
+				int sslot = heap_alloc_slot(VM_STRING);
+				heap[sslot].s = string_ref(&EMPTY_STRING);
+				elem.i = sslot;
+			}
+			if (slot > 0) {
+				heap_set_page(slot, array_pushback(old, elem, dt, st));
+			}
+			if (type_arg == 2) {
+				if (slot > 0) heap_ref(slot);
+				stack_push(slot > 0 ? slot : -1);
+				stack_push(new_idx);
+			} else {
+				if (dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING)
+					heap_ref(elem.i);
+				stack_push(elem);
+			}
+			return;
+		}
+		if (!strcmp(f->name, "At") && f->nr_arguments == 2) {
+			int idx = stack_pop().i;
+			int slot = stack_pop().i;
+			struct page *p = slot > 0 ? heap_get_page(slot) : NULL;
+			if (!p || p->type != ARRAY_PAGE || idx < 0 || idx >= p->nr_vars) {
+				stack_push(-1);
+				stack_push(0);
+			} else {
+				heap_ref(slot);
+				stack_push(slot);
+				stack_push(idx);
+			}
+			return;
+		}
+		if ((!strcmp(f->name, "Last") || !strcmp(f->name, "Back")) && f->nr_arguments == 1) {
+			int slot = stack_pop().i;
+			struct page *p = slot > 0 ? heap_get_page(slot) : NULL;
+			if (!p || p->type != ARRAY_PAGE || p->nr_vars <= 0) {
+				stack_push(-1);
+				stack_push(0);
+			} else {
+				heap_ref(slot);
+				stack_push(slot);
+				stack_push(p->nr_vars - 1);
+			}
+			return;
+		}
+		if ((!strcmp(f->name, "First") || !strcmp(f->name, "Front")) && f->nr_arguments == 1) {
+			int slot = stack_pop().i;
+			struct page *p = slot > 0 ? heap_get_page(slot) : NULL;
+			if (!p || p->type != ARRAY_PAGE || p->nr_vars <= 0) {
+				stack_push(-1);
+				stack_push(0);
+			} else {
+				heap_ref(slot);
+				stack_push(slot);
+				stack_push(0);
+			}
+			return;
+		}
+		if (!strcmp(f->name, "Find") && f->nr_arguments >= 2) {
+			if (f->nr_arguments == 2) {
+				union vm_value val = stack_pop();
+				int slot = stack_pop().i;
+				struct page *p = slot > 0 ? heap_get_page(slot) : NULL;
+				int found = -1;
+				if (p && p->type == ARRAY_PAGE) {
+					for (int i = 0; i < p->nr_vars; i++) {
+						if (p->values[i].i == val.i) {
+							found = i;
+							break;
+						}
+					}
+				}
+				stack_push(found);
+				return;
+			}
+		}
+		if (!strcmp(f->name, "Erase") && f->nr_arguments == 2) {
+			int idx = stack_pop().i;
+			int slot = stack_pop().i;
+			bool ok = false;
+			if (slot > 0) {
+				struct page *old = heap_get_page(slot);
+				if (old && old->type == ARRAY_PAGE)
+					heap_set_page(slot, array_erase(old, idx, &ok));
+			}
+			if (f->return_type.data != AIN_VOID)
+				stack_push(ok ? 1 : 0);
+			return;
+		}
+		if (!strcmp(f->name, "Numof") && f->nr_arguments == 1) {
+			int slot = stack_pop().i;
+			struct page *p = slot > 0 ? heap_get_page(slot) : NULL;
+			stack_push((p && p->type == ARRAY_PAGE) ? p->nr_vars : 0);
+			return;
+		}
+		if (!strcmp(f->name, "Empty") && f->nr_arguments == 1) {
+			int slot = stack_pop().i;
+			struct page *p = slot > 0 ? heap_get_page(slot) : NULL;
+			stack_push((!p || p->type != ARRAY_PAGE || p->nr_vars == 0) ? 1 : 0);
+			return;
+		}
+		if ((!strcmp(f->name, "Alloc") || !strcmp(f->name, "Realloc")) && f->nr_arguments == 2) {
+			union vm_value dim = stack_pop();
+			int slot = stack_pop().i;
+			if (slot > 0) {
+				struct page *old = heap_get_page(slot);
+				if (old && old->type != ARRAY_PAGE) old = NULL;
+				enum ain_data_type dt = old ? old->a_type : AIN_ARRAY_INT;
+				int st = old ? old->array.struct_type : -1;
+				struct page *np = !strcmp(f->name, "Realloc") && old
+					? realloc_array(old, 1, &dim, dt, st, true)
+					: alloc_array(1, &dim, dt, st, true);
+				if (old && old != np) free_page(old);
+				heap_set_page(slot, np);
+			}
+			return;
+		}
+		if ((!strcmp(f->name, "Free") || !strcmp(f->name, "Clear")) && f->nr_arguments == 1) {
+			int slot = stack_pop().i;
+			if (slot > 0) {
+				struct page *old = heap_get_page(slot);
+				if (old && old->type == ARRAY_PAGE) {
+					delete_page_vars(old);
+					free_page(old);
+					heap_set_page(slot, NULL);
+				}
+			}
+			return;
+		}
+		if (!strcmp(f->name, "PushBack") && f->nr_arguments == 2) {
+			union vm_value val = stack_pop();
+			int slot = stack_pop().i;
+			if (slot > 0) {
+				struct page *old = heap_get_page(slot);
+				if (old && old->type != ARRAY_PAGE) old = NULL;
+				enum ain_data_type dt = old ? old->a_type : AIN_ARRAY_INT;
+				int st = old ? old->array.struct_type : -1;
+				heap_set_page(slot, array_pushback(old, val, dt, st));
+			}
+			return;
+		}
+		if (!strcmp(f->name, "PopBack") && f->nr_arguments == 1) {
+			int slot = stack_pop().i;
+			if (slot > 0) {
+				struct page *old = heap_get_page(slot);
+				if (old && old->type == ARRAY_PAGE && old->nr_vars > 0)
+					heap_set_page(slot, array_popback(old));
+			}
+			return;
+		}
+	}
 
 	if (!libraries[libno] || !libraries[libno][fno].fun) {
 #ifdef ALLOW_HLL_STUBS
@@ -307,11 +516,13 @@ void hll_call(int libno, int fno)
 			case AIN_REF_LONG_INT:
 			case AIN_REF_BOOL:
 			case AIN_REF_FLOAT:
+			case AIN_REF_HLL_PARAM:
 				stack_ptr -= 2;
 				break;
 			case AIN_REF_STRING:
 			case AIN_REF_STRUCT:
 			case AIN_REF_ARRAY_TYPE:
+			case AIN_REF_ARRAY:
 			case AIN_REF_FUNC_TYPE:
 				stack_ptr--;
 				break;
@@ -323,6 +534,10 @@ void hll_call(int libno, int fno)
 		}
 		switch (f->return_type.data) {
 		case AIN_VOID:
+			break;
+		case AIN_REF_HLL_PARAM:
+			stack_push(-1);
+			stack_push(0);
 			break;
 		case AIN_STRING: {
 			int slot = heap_alloc_slot(VM_STRING);
