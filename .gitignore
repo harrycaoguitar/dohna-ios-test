@@ -1,0 +1,15 @@
+# 严禁将庞大的游戏资源与备份推送到 GitHub
+WESFGDSGDRGDR1/
+GameData_iPad/
+*.afa
+*.ain
+*.bin
+*.bak
+*.exe
+*.dll
+*.apeg
+*.ipa
+build-ios/
+build-deps/
+ios-deps/
+Payload/

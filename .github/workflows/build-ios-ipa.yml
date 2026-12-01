@@ -1,0 +1,122 @@
+name: Build xsystem4 iPad IPA (Unsigned)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-14
+    steps:
+      - name: Checkout workspace
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools (Meson / Ninja / CMake / Flex / Bison)
+        run: |
+          brew install meson ninja cmake pkg-config flex bison autoconf automake libtool
+
+      - name: Verify iOS SDK
+        run: |
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build iOS arm64 static dependencies (SDL2 / FreeType / libpng / libwebp / libjpeg-turbo / libsndfile / libffi / cglm)
+        run: |
+          set -euo pipefail
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          PREFIX="$PWD/ios-deps"
+          mkdir -p "$PREFIX" build-deps
+          cd build-deps
+
+          COMMON_CMAKE_ARGS=(
+            -DCMAKE_SYSTEM_NAME=iOS
+            -DCMAKE_OSX_ARCHITECTURES=arm64
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+            -DCMAKE_OSX_SYSROOT="$SDK_PATH"
+            -DCMAKE_INSTALL_PREFIX="$PREFIX"
+            -DBUILD_SHARED_LIBS=OFF
+            -DCMAKE_BUILD_TYPE=Release
+          )
+
+          # 1. SDL2
+          git clone --depth 1 --branch release-2.30.10 https://github.com/libsdl-org/SDL.git
+          cmake -S SDL -B build-sdl "${COMMON_CMAKE_ARGS[@]}" -DSDL_TEST=OFF
+          cmake --build build-sdl --target install -j$(sysctl -n hw.ncpu)
+
+          # 2. libpng
+          git clone --depth 1 --branch v1.6.44 https://github.com/pnggroup/libpng.git
+          cmake -S libpng -B build-png "${COMMON_CMAKE_ARGS[@]}" -DPNG_TESTS=OFF -DPNG_EXECUTABLES=OFF
+          cmake --build build-png --target install -j$(sysctl -n hw.ncpu)
+
+          # 3. FreeType
+          git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git
+          cmake -S freetype -B build-ft "${COMMON_CMAKE_ARGS[@]}" -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_BROTLI=ON
+          cmake --build build-ft --target install -j$(sysctl -n hw.ncpu)
+
+          # 4. libwebp
+          git clone --depth 1 --branch v1.4.0 https://github.com/webmproject/libwebp.git
+          cmake -S libwebp -B build-webp "${COMMON_CMAKE_ARGS[@]}" -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_WEBPMUX=OFF -DWEBP_BUILD_EXTRAS=OFF
+          cmake --build build-webp --target install -j$(sysctl -n hw.ncpu)
+
+          # 5. libjpeg-turbo
+          git clone --depth 1 --branch 3.0.4 https://github.com/libjpeg-turbo/libjpeg-turbo.git
+          cmake -S libjpeg-turbo -B build-jpeg "${COMMON_CMAKE_ARGS[@]}" -DENABLE_SHARED=OFF -DWITH_TURBOJPEG=ON
+          cmake --build build-jpeg --target install -j$(sysctl -n hw.ncpu)
+
+          # 6. libsndfile
+          git clone --depth 1 --branch 1.2.2 https://github.com/libsndfile/libsndfile.git
+          cmake -S libsndfile -B build-sndfile "${COMMON_CMAKE_ARGS[@]}" -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DENABLE_EXTERNAL_LIBS=OFF
+          cmake --build build-sndfile --target install -j$(sysctl -n hw.ncpu)
+
+          # 7. cglm
+          git clone --depth 1 --branch v0.9.4 https://github.com/recp/cglm.git
+          cmake -S cglm -B build-cglm "${COMMON_CMAKE_ARGS[@]}" -DCGLM_STATIC=ON -DCGLM_SHARED=OFF
+          cmake --build build-cglm --target install -j$(sysctl -n hw.ncpu)
+
+          # 8. libffi (iOS arm64 static build)
+          git clone --depth 1 --branch v3.4.6 https://github.com/libffi/libffi.git
+          cd libffi
+          ./autogen.sh
+          CC="$(xcrun --sdk iphoneos -f clang)" \
+          CFLAGS="-arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0 -O2" \
+          ./configure --host=aarch64-apple-darwin --prefix="$PREFIX" --enable-static --disable-shared --disable-docs
+          make -j$(sysctl -n hw.ncpu)
+          make install
+          cd ..
+
+      - name: Patch xsystem4 entry point for iOS launcher
+        run: |
+          # 将 xsystem4 主函数重命名为 xsystem4_main，由 ios_launcher.m 托管生命周期与沙盒路径
+          sed -i '' 's/^int main(/int xsystem4_main(/' xsystem4/src/system4.c
+
+      - name: Compile xsystem4 + iOS launcher & Package unsigned IPA
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="$PWD/ios-deps/lib/pkgconfig"
+          export PKG_CONFIG_LIBDIR="$PWD/ios-deps/lib/pkgconfig"
+
+          meson setup build-ios xsystem4 \
+            --cross-file ios-port/ios-arm64-cross.txt \
+            -Dbuildtype=release \
+            -Dopengles=enabled \
+            -Ddebugger=disabled
+
+          ninja -C build-ios
+
+          # 组装 .app 目录并打包为未签名 .ipa（供 AltStore / SideStore / Sideloadly / TrollStore 侧载）
+          APP_DIR="Payload/xsystem4-ipad.app"
+          mkdir -p "$APP_DIR/shaders" "$APP_DIR/fonts"
+          cp ios-port/Info.plist "$APP_DIR/Info.plist"
+          cp -R xsystem4/shaders/* "$APP_DIR/shaders/"
+          cp -R xsystem4/fonts/* "$APP_DIR/fonts/"
+          cp build-ios/src/xsystem4 "$APP_DIR/xsystem4-ipad"
+          chmod +x "$APP_DIR/xsystem4-ipad"
+
+          zip -r9 xsystem4-ipad-unsigned.ipa Payload
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xsystem4-ipad-unsigned-ipa
+          path: xsystem4-ipad-unsigned.ipa
