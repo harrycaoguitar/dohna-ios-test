@@ -203,7 +203,10 @@ static union vm_value *stack_pop_var(void)
 	if (unlikely(!heap_index_valid(heap_index)))
 		VM_ERROR("Out of bounds heap index: %d/%d", heap_index, page_index);
 	if (unlikely(!heap[heap_index].page || page_index < 0 || page_index >= heap[heap_index].page->nr_vars))
-		VM_ERROR("Out of bounds page index: %d/%d (nr_vars=%d)", heap_index, page_index, heap[heap_index].page ? heap[heap_index].page->nr_vars : -1);
+		VM_ERROR("Out of bounds page index: %d/%d (type=%d idx=%d nr_vars=%d)", heap_index, page_index,
+			heap[heap_index].page ? (int)heap[heap_index].page->type : -1,
+			heap[heap_index].page ? heap[heap_index].page->index : -1,
+			heap[heap_index].page ? heap[heap_index].page->nr_vars : -1);
 	return &heap[heap_index].page->values[page_index];
 }
 
@@ -214,7 +217,10 @@ union vm_value *stack_peek_var(void)
 	if (unlikely(!heap_index_valid(heap_index)))
 		VM_ERROR("Out of bounds heap index: %d/%d", heap_index, page_index);
 	if (unlikely(!heap[heap_index].page || page_index < 0 || page_index >= heap[heap_index].page->nr_vars))
-		VM_ERROR("Out of bounds page index: %d/%d (nr_vars=%d)", heap_index, page_index, heap[heap_index].page ? heap[heap_index].page->nr_vars : -1);
+		VM_ERROR("Out of bounds page index: %d/%d (type=%d idx=%d nr_vars=%d)", heap_index, page_index,
+			heap[heap_index].page ? (int)heap[heap_index].page->type : -1,
+			heap[heap_index].page ? heap[heap_index].page->index : -1,
+			heap[heap_index].page ? heap[heap_index].page->nr_vars : -1);
 	return &heap[heap_index].page->values[page_index];
 }
 
@@ -2495,8 +2501,11 @@ static enum opcode execute_instruction(enum opcode opcode)
 				t = &ain->functions[owner->index].vars[varno].type;
 			if (t) {
 				st = t->struc;
-				if (t->array_type) {
-					switch (t->array_type->data) {
+				struct ain_type *elem = t->array_type;
+				while (elem && elem->data == AIN_WRAP && elem->array_type)
+					elem = elem->array_type;
+				if (elem) {
+					switch (elem->data) {
 					case AIN_STRUCT: dt = AIN_ARRAY_STRUCT; break;
 					case AIN_STRING: dt = AIN_ARRAY_STRING; break;
 					case AIN_FLOAT:  dt = AIN_ARRAY_FLOAT; break;

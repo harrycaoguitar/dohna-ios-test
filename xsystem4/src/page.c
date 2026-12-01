@@ -236,7 +236,10 @@ static enum ain_data_type elem_to_array_type(struct ain_type *t)
 {
 	if (!t || !t->array_type)
 		return AIN_ARRAY_INT;
-	switch (t->array_type->data) {
+	struct ain_type *elem = t->array_type;
+	while (elem && elem->data == AIN_WRAP && elem->array_type)
+		elem = elem->array_type;
+	switch (elem->data) {
 	case AIN_STRUCT: return AIN_ARRAY_STRUCT;
 	case AIN_STRING: return AIN_ARRAY_STRING;
 	case AIN_FLOAT:  return AIN_ARRAY_FLOAT;

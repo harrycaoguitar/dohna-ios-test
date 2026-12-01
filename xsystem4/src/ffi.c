@@ -20,7 +20,57 @@
 #include <string.h>
 #include <ffi.h>
 #include <SDL.h>
+#include <ctype.h>
+#include <stdio.h>
 #include "system4/ain.h"
+
+// Simple HashMap pool for AIN v14 HashMap HLL
+struct hm_entry {
+	char *key;
+	int32_t value;
+};
+struct hm_table {
+	bool used;
+	struct hm_entry *entries;
+	int count;
+	int cap;
+};
+static struct hm_table *hm_pool = NULL;
+static int hm_pool_cap = 0;
+
+static int hm_create(void) {
+	for (int i = 1; i < hm_pool_cap; i++) {
+		if (!hm_pool[i].used) {
+			hm_pool[i].used = true;
+			hm_pool[i].entries = NULL;
+			hm_pool[i].count = 0;
+			hm_pool[i].cap = 0;
+			return i;
+		}
+	}
+	int new_cap = hm_pool_cap ? hm_pool_cap * 2 : 64;
+	hm_pool = realloc(hm_pool, sizeof(struct hm_table) * new_cap);
+	memset(hm_pool + hm_pool_cap, 0, sizeof(struct hm_table) * (new_cap - hm_pool_cap));
+	int id = hm_pool_cap ? hm_pool_cap : 1;
+	hm_pool_cap = new_cap;
+	hm_pool[id].used = true;
+	return id;
+}
+
+static struct hm_table *hm_get(int id) {
+	if (id <= 0 || id >= hm_pool_cap || !hm_pool[id].used)
+		return NULL;
+	return &hm_pool[id];
+}
+
+static void hm_clear(struct hm_table *t) {
+	if (!t) return;
+	for (int i = 0; i < t->count; i++) free(t->entries[i].key);
+	free(t->entries);
+	t->entries = NULL;
+	t->count = 0;
+	t->cap = 0;
+}
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 #include "vm.h"
@@ -463,11 +513,15 @@ void hll_call(int libno, int fno, int type_arg)
 				if (old && old->type != ARRAY_PAGE) old = NULL;
 				enum ain_data_type dt = old ? old->a_type : AIN_ARRAY_INT;
 				int st = old ? old->array.struct_type : -1;
-				struct page *np = !strcmp(f->name, "Realloc") && old
-					? realloc_array(old, 1, &dim, dt, st, true)
-					: alloc_array(1, &dim, dt, st, true);
-				if (old && old != np) free_page(old);
-				heap_set_page(slot, np);
+				if (!strcmp(f->name, "Realloc") && old) {
+					heap_set_page(slot, realloc_array(old, 1, &dim, dt, st, true));
+				} else {
+					if (old) {
+						delete_page_vars(old);
+						free_page(old);
+					}
+					heap_set_page(slot, alloc_array(1, &dim, dt, st, true));
+				}
 			}
 			return;
 		}
@@ -506,6 +560,290 @@ void hll_call(int libno, int fno, int type_arg)
 		}
 	}
 
+	// AIN v14 built-in HashMap HLL
+	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "HashMap")) {
+		if (!strcmp(f->name, "Create")) {
+			stack_push(hm_create());
+			return;
+		}
+		if (!strcmp(f->name, "Release") && f->nr_arguments == 1) {
+			int id = stack_pop().i;
+			struct hm_table *t = hm_get(id);
+			if (t) { hm_clear(t); t->used = false; }
+			return;
+		}
+		if (!strcmp(f->name, "Free") && f->nr_arguments == 1) {
+			int id = stack_pop().i;
+			hm_clear(hm_get(id));
+			return;
+		}
+		if (!strcmp(f->name, "Add") && f->nr_arguments == 3) {
+			int32_t val = stack_pop().i;
+			int kslot = stack_pop().i;
+			int id = stack_pop().i;
+			struct hm_table *t = hm_get(id);
+			struct string *ks = kslot >= 0 ? heap_get_string(kslot) : NULL;
+			int ok = 0;
+			if (t && ks) {
+				bool exists = false;
+				for (int i = 0; i < t->count; i++) {
+					if (!strcmp(t->entries[i].key, ks->text)) {
+						t->entries[i].value = val;
+						exists = true;
+						break;
+					}
+				}
+				if (!exists) {
+					if (t->count >= t->cap) {
+						t->cap = t->cap ? t->cap * 2 : 16;
+						t->entries = xrealloc(t->entries, sizeof(struct hm_entry) * t->cap);
+					}
+					t->entries[t->count].key = strdup(ks->text);
+					t->entries[t->count].value = val;
+					t->count++;
+				}
+				ok = 1;
+			}
+			if (kslot >= 0) heap_unref(kslot);
+			stack_push(ok);
+			return;
+		}
+		if (!strcmp(f->name, "Erase") && f->nr_arguments == 2) {
+			int kslot = stack_pop().i;
+			int id = stack_pop().i;
+			struct hm_table *t = hm_get(id);
+			struct string *ks = kslot >= 0 ? heap_get_string(kslot) : NULL;
+			if (t && ks) {
+				for (int i = 0; i < t->count; i++) {
+					if (!strcmp(t->entries[i].key, ks->text)) {
+						free(t->entries[i].key);
+						t->entries[i] = t->entries[t->count - 1];
+						t->count--;
+						break;
+					}
+				}
+			}
+			if (kslot >= 0) heap_unref(kslot);
+			return;
+		}
+		if (!strcmp(f->name, "Numof") && f->nr_arguments == 1) {
+			struct hm_table *t = hm_get(stack_pop().i);
+			stack_push(t ? t->count : 0);
+			return;
+		}
+		if (!strcmp(f->name, "Empty") && f->nr_arguments == 1) {
+			struct hm_table *t = hm_get(stack_pop().i);
+			stack_push((!t || t->count == 0) ? 1 : 0);
+			return;
+		}
+		if (!strcmp(f->name, "Any") && f->nr_arguments == 1) {
+			struct hm_table *t = hm_get(stack_pop().i);
+			stack_push((t && t->count > 0) ? 1 : 0);
+			return;
+		}
+		if (!strcmp(f->name, "Any") && f->nr_arguments == 2) {
+			int kslot = stack_pop().i;
+			int id = stack_pop().i;
+			struct hm_table *t = hm_get(id);
+			struct string *ks = kslot >= 0 ? heap_get_string(kslot) : NULL;
+			int found = 0;
+			if (t && ks) {
+				for (int i = 0; i < t->count; i++) {
+					if (!strcmp(t->entries[i].key, ks->text)) { found = 1; break; }
+				}
+			}
+			if (kslot >= 0) heap_unref(kslot);
+			stack_push(found);
+			return;
+		}
+		if (!strcmp(f->name, "At") && f->nr_arguments == 3) {
+			int varno = stack_pop().i;
+			int pageno = stack_pop().i;
+			int kslot = stack_pop().i;
+			int id = stack_pop().i;
+			struct hm_table *t = hm_get(id);
+			struct string *ks = kslot >= 0 ? heap_get_string(kslot) : NULL;
+			int found = 0;
+			if (t && ks) {
+				for (int i = 0; i < t->count; i++) {
+					if (!strcmp(t->entries[i].key, ks->text)) {
+						if (heap_index_valid(pageno) && heap[pageno].page && varno >= 0 && varno < heap[pageno].page->nr_vars)
+							heap[pageno].page->values[varno].i = t->entries[i].value;
+						found = 1;
+						break;
+					}
+				}
+			}
+			if (kslot >= 0) heap_unref(kslot);
+			stack_push(found);
+			return;
+		}
+	}
+
+	// AIN v14 built-in Int / Float / String HLLs
+	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "Int")) {
+		if ((!strcmp(f->name, "ToString") || !strcmp(f->name, "ToWideString")) && f->nr_arguments == 2) {
+			int pad = stack_pop().i;
+			int varno = stack_pop().i;
+			int pageno = stack_pop().i;
+			int32_t v = (heap_index_valid(pageno) && heap[pageno].page && varno >= 0 && varno < heap[pageno].page->nr_vars)
+				? heap[pageno].page->values[varno].i : 0;
+			char buf[64];
+			if (pad > 0 && pad < 32) snprintf(buf, sizeof(buf), "%0*d", pad, v);
+			else snprintf(buf, sizeof(buf), "%d", v);
+			int sslot = heap_alloc_slot(VM_STRING);
+			heap[sslot].s = make_string(buf, strlen(buf));
+			stack_push(sslot);
+			return;
+		}
+		if ((!strcmp(f->name, "ToHexString") || !strcmp(f->name, "ToLowerHexString")) && f->nr_arguments == 2) {
+			int pad = stack_pop().i;
+			int varno = stack_pop().i;
+			int pageno = stack_pop().i;
+			uint32_t v = (heap_index_valid(pageno) && heap[pageno].page && varno >= 0 && varno < heap[pageno].page->nr_vars)
+				? (uint32_t)heap[pageno].page->values[varno].i : 0;
+			char buf[64];
+			const char *fmt = !strcmp(f->name, "ToHexString") ? "%0*X" : "%0*x";
+			snprintf(buf, sizeof(buf), fmt, pad > 0 ? pad : 1, v);
+			int sslot = heap_alloc_slot(VM_STRING);
+			heap[sslot].s = make_string(buf, strlen(buf));
+			stack_push(sslot);
+			return;
+		}
+	}
+
+	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "Float")) {
+		if ((!strcmp(f->name, "ToString") || !strcmp(f->name, "ToWideString")) && f->nr_arguments == 3) {
+			int pad = stack_pop().i;
+			int dec = stack_pop().i;
+			int varno = stack_pop().i;
+			int pageno = stack_pop().i;
+			float v = (heap_index_valid(pageno) && heap[pageno].page && varno >= 0 && varno < heap[pageno].page->nr_vars)
+				? heap[pageno].page->values[varno].f : 0.0f;
+			char buf[64];
+			if (dec >= 0 && dec < 16) snprintf(buf, sizeof(buf), "%.*f", dec, v);
+			else snprintf(buf, sizeof(buf), "%g", v);
+			(void)pad;
+			int sslot = heap_alloc_slot(VM_STRING);
+			heap[sslot].s = make_string(buf, strlen(buf));
+			stack_push(sslot);
+			return;
+		}
+	}
+
+	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "String")) {
+		if (!strcmp(f->name, "LengthByte") && f->nr_arguments == 1) {
+			int sslot = stack_pop().i;
+			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
+			stack_push(s ? (int32_t)s->size : 0);
+			return;
+		}
+		if (!strcmp(f->name, "Length") && f->nr_arguments == 1) {
+			int sslot = stack_pop().i;
+			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
+			stack_push(s ? (int32_t)s->size : 0);
+			return;
+		}
+		if (!strcmp(f->name, "Empty") && f->nr_arguments == 1) {
+			int sslot = stack_pop().i;
+			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
+			stack_push((!s || s->size == 0) ? 1 : 0);
+			return;
+		}
+		if (!strcmp(f->name, "ToInt") && f->nr_arguments == 1) {
+			int sslot = stack_pop().i;
+			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
+			stack_push(s ? (int32_t)atoi(s->text) : 0);
+			return;
+		}
+		if (!strcmp(f->name, "ToFloat") && f->nr_arguments == 1) {
+			int sslot = stack_pop().i;
+			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
+			union vm_value r; r.f = s ? (float)atof(s->text) : 0.0f;
+			stack_push(r);
+			return;
+		}
+		if (!strcmp(f->name, "Find") && f->nr_arguments == 2) {
+			int kslot = stack_pop().i;
+			int sslot = stack_pop().i;
+			struct string *k = kslot >= 0 ? heap_get_string(kslot) : NULL;
+			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
+			int idx = -1;
+			if (s && k) {
+				char *p = strstr(s->text, k->text);
+				if (p) idx = (int)(p - s->text);
+			}
+			if (kslot >= 0) heap_unref(kslot);
+			stack_push(idx);
+			return;
+		}
+		if (!strcmp(f->name, "Contains") && f->nr_arguments == 2) {
+			int kslot = stack_pop().i;
+			int sslot = stack_pop().i;
+			struct string *k = kslot >= 0 ? heap_get_string(kslot) : NULL;
+			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
+			int found = (s && k && strstr(s->text, k->text) != NULL) ? 1 : 0;
+			if (kslot >= 0) heap_unref(kslot);
+			stack_push(found);
+			return;
+		}
+	}
+
+	// AIN v14 built-in Delegate HLL
+	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "Delegate")) {
+		if ((!strcmp(f->name, "Add") || !strcmp(f->name, "Set")) && f->nr_arguments == 2) {
+			int fno = stack_pop().i;
+			int obj = stack_pop().i;
+			int dg_slot = stack_pop().i;
+			if (dg_slot > 0) {
+				struct page *dg = heap_get_page(dg_slot);
+				if (!strcmp(f->name, "Set") && dg) {
+					dg = delegate_clear(dg);
+				}
+				heap_set_page(dg_slot, delegate_append(dg, obj, fno));
+			}
+			return;
+		}
+		if (!strcmp(f->name, "Erase") && f->nr_arguments == 2) {
+			int fno = stack_pop().i;
+			int obj = stack_pop().i;
+			int dg_slot = stack_pop().i;
+			if (dg_slot > 0) {
+				struct page *dg = heap_get_page(dg_slot);
+				if (dg) delegate_erase(dg, obj, fno);
+			}
+			return;
+		}
+		if (!strcmp(f->name, "Clear") && f->nr_arguments == 1) {
+			int dg_slot = stack_pop().i;
+			if (dg_slot > 0) {
+				struct page *dg = heap_get_page(dg_slot);
+				if (dg) heap_set_page(dg_slot, delegate_clear(dg));
+			}
+			return;
+		}
+		if (!strcmp(f->name, "Numof") && f->nr_arguments == 1) {
+			int dg_slot = stack_pop().i;
+			struct page *dg = dg_slot > 0 ? heap_get_page(dg_slot) : NULL;
+			stack_push(dg ? delegate_numof(dg) : 0);
+			return;
+		}
+		if (!strcmp(f->name, "Empty") && f->nr_arguments == 1) {
+			int dg_slot = stack_pop().i;
+			struct page *dg = dg_slot > 0 ? heap_get_page(dg_slot) : NULL;
+			stack_push((!dg || delegate_numof(dg) == 0) ? 1 : 0);
+			return;
+		}
+		if (!strcmp(f->name, "IsExist") && f->nr_arguments == 2) {
+			int fno = stack_pop().i;
+			int obj = stack_pop().i;
+			int dg_slot = stack_pop().i;
+			struct page *dg = dg_slot > 0 ? heap_get_page(dg_slot) : NULL;
+			stack_push((dg && delegate_contains(dg, obj, fno)) ? 1 : 0);
+			return;
+		}
+	}
+
 	if (!libraries[libno] || !libraries[libno][fno].fun) {
 #ifdef ALLOW_HLL_STUBS
 		WARNING("[HLL-STUB] Unimplemented HLL call: %s.%s (args=%d, ret=%d)",
@@ -517,6 +855,10 @@ void hll_call(int libno, int fno, int type_arg)
 			case AIN_REF_BOOL:
 			case AIN_REF_FLOAT:
 			case AIN_REF_HLL_PARAM:
+			case AIN_WRAP:
+			case AIN_OPTION:
+			case AIN_IFACE:
+			case 95: // AIN_METHOD (obj, fno)
 				stack_ptr -= 2;
 				break;
 			case AIN_REF_STRING:
@@ -536,6 +878,9 @@ void hll_call(int libno, int fno, int type_arg)
 		case AIN_VOID:
 			break;
 		case AIN_REF_HLL_PARAM:
+		case AIN_WRAP:
+		case AIN_OPTION:
+		case AIN_IFACE:
 			stack_push(-1);
 			stack_push(0);
 			break;
