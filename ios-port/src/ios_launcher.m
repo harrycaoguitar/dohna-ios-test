@@ -60,6 +60,13 @@ int SDL_main(int argc, char *argv[]) {
             [[NSFileManager defaultManager] createDirectoryAtPath:saveDir withIntermediateDirectories:YES attributes:nil error:nil];
         }
 
+        // 记录 App Bundle 资源目录，供 text.c / video.c 在 chdir(gameDir) 后仍能找到 fonts/ 与 shaders/
+        NSString *resDir = [[NSBundle mainBundle] resourcePath];
+        if (resDir) {
+            setenv("XSYS4_BUNDLE_DIR", resDir.UTF8String, 1);
+            printf("[iOS Launcher] Bundle resourcePath: %s\n", resDir.UTF8String);
+        }
+
         // iPad 触控与横屏优化参数
         SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
         SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
@@ -83,7 +90,41 @@ int SDL_main(int argc, char *argv[]) {
         chdir(gameDir.UTF8String);
         printf("[iOS Launcher] Launching xsystem4 in: %s\n", gameDir.UTF8String);
 
-        // 传入 GBK 编码与游戏目录参数启动 xsystem4
+        // 解析 iPad 上保证可读的中文字体路径（优先系统苹方，回退到 App Bundle 内置全字库 HanaMinA.ttf）
+        NSString *chosenFont = nil;
+        NSArray<NSString *> *fontCandidates = @[
+            @"/System/Library/Fonts/CoreUI/PingFang.ttc",
+            @"/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+            @"/System/Library/Fonts/Core/PingFang.ttc",
+            resDir ? [resDir stringByAppendingPathComponent:@"fonts/HanaMinA.ttf"] : @"",
+            resDir ? [resDir stringByAppendingPathComponent:@"fonts/VL-Gothic-Regular.ttf"] : @""
+        ];
+        for (NSString *cand in fontCandidates) {
+            if (cand.length == 0) continue;
+            FILE *fp = fopen(cand.UTF8String, "rb");
+            if (fp) {
+                fclose(fp);
+                chosenFont = cand;
+                printf("[iOS Launcher] Selected font: %s\n", chosenFont.UTF8String);
+                break;
+            }
+        }
+
+        // 传入 GBK 编码、字体路径与游戏目录参数启动 xsystem4
+        if (chosenFont) {
+            char *x4_argv[] = {
+                "xsystem4-ipad",
+                "--encoding",
+                "gbk",
+                "--font-gothic",
+                (char *)chosenFont.UTF8String,
+                "--font-mincho",
+                (char *)chosenFont.UTF8String,
+                (char *)gameDir.UTF8String,
+                NULL
+            };
+            return xsystem4_main(8, x4_argv);
+        }
         char *x4_argv[] = {
             "xsystem4-ipad",
             "--encoding",

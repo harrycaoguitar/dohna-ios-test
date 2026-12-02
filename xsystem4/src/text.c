@@ -69,6 +69,7 @@ static struct font *load_font(enum font_face type)
 	if (use_gbk) {
 		static const char *gbk_font_paths[] = {
 #ifdef __APPLE__
+			"/System/Library/Fonts/CoreUI/PingFang.ttc",
 			"/System/Library/Fonts/LanguageSupport/PingFang.ttc",
 			"/System/Library/Fonts/Core/PingFang.ttc",
 			"/System/Library/Fonts/STHeiti Medium.ttc",
@@ -84,6 +85,19 @@ static struct font *load_font(enum font_face type)
 			if ((font = ft_font_load(gbk_font_paths[i])))
 				return font;
 		}
+	}
+	// App bundle fonts (iOS/macOS after chdir to GameData)
+	const char *bundle_dir = getenv("XSYS4_BUNDLE_DIR");
+	if (bundle_dir && *bundle_dir) {
+		char bpath[PATH_MAX];
+		if (use_gbk) {
+			snprintf(bpath, sizeof(bpath), "%s/fonts/HanaMinA.ttf", bundle_dir);
+			if ((font = ft_font_load(bpath)))
+				return font;
+		}
+		snprintf(bpath, sizeof(bpath), "%s/%s", bundle_dir, local_font_paths[type]);
+		if ((font = ft_font_load(bpath)))
+			return font;
 	}
 	// installed default font
 	if ((font = ft_font_load(default_font_paths[type])))

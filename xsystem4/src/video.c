@@ -76,6 +76,14 @@ static GLchar *read_shader_file(const char *path)
 {
 	GLchar *source = SDL_LoadFile(path, NULL);
 	if (!source) {
+		const char *bundle_dir = getenv("XSYS4_BUNDLE_DIR");
+		if (bundle_dir && *bundle_dir) {
+			char bpath[PATH_MAX];
+			snprintf(bpath, sizeof(bpath), "%s/%s", bundle_dir, path);
+			source = SDL_LoadFile(bpath, NULL);
+		}
+	}
+	if (!source) {
 		char full_path[PATH_MAX];
 		snprintf(full_path, PATH_MAX, XSYS4_DATA_DIR "/%s", path);
 		source = SDL_LoadFile(full_path, NULL);
