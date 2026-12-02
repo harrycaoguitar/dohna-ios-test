@@ -19,6 +19,7 @@
 #include "gfx/gl.h"
 #include <cglm/cglm.h>
 #include <string.h>
+#include <stdlib.h>
 #include <errno.h>
 #include <limits.h>
 
