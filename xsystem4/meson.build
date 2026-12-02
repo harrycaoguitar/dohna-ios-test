@@ -69,6 +69,13 @@ libsys4_dep = libsys4_proj.get_variable('libsys4_dep')
 
 subdir('src')
 
+if not meson.is_cross_build()
+    viewport_test = executable('test-viewport', 'test/viewport.c',
+            include_directories : incdir, dependencies : sdl2,
+            c_args : ['-UNDEBUG'])
+    test('viewport', viewport_test)
+endif
+
 install_subdir('shaders', install_dir : get_option('datadir') / 'xsystem4')
 install_subdir('fonts', install_dir : get_option('datadir') / 'xsystem4')
 install_data('debugger.scm', install_dir : get_option('datadir') / 'xsystem4')

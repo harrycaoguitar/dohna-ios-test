@@ -21,6 +21,7 @@
 #include "queue.h"
 #include "gfx/gfx.h"
 #include "gfx/private.h"
+#include "gfx/viewport.h"
 #include "input.h"
 #include "scene.h"
 #include "vm.h"
@@ -228,21 +229,15 @@ void key_clear_flag(bool no_ctrl)
 	}
 }
 
-// SDL mouse events are in window points; the viewport is in drawable pixels
-// and uses a bottom-left origin. Convert before hit testing (including bars).
-static SDL_Rect mouse_viewport(void)
+static bool window_to_game(int wx, int wy, int *x, int *y)
 {
-	int ww, wh, dw, dh;
+	int ww, wh;
 	SDL_GetWindowSize(sdl.window, &ww, &wh);
-	SDL_GL_GetDrawableSize(sdl.window, &dw, &dh);
-	if (ww <= 0 || wh <= 0 || dw <= 0 || dh <= 0)
-		return (SDL_Rect){0};
-	int top = dh - sdl.viewport.y - sdl.viewport.h;
-	int left = (int)((int64_t)sdl.viewport.x * ww / dw);
-	int right = (int)((int64_t)(sdl.viewport.x + sdl.viewport.w) * ww / dw);
-	int y = (int)((int64_t)top * wh / dh);
-	int bottom = (int)((int64_t)(top + sdl.viewport.h) * wh / dh);
-	return (SDL_Rect){left, y, right - left, bottom - y};
+#ifdef __IOS__
+	gfx_update_screen_scale();
+#endif
+	return gfx_window_to_logical(sdl.viewport, sdl.drawable_w, sdl.drawable_h, ww, wh,
+			sdl.w, sdl.h, wx, wy, x, y);
 }
 
 void mouse_get_pos(int *x, int *y)
@@ -254,19 +249,22 @@ void mouse_get_pos(int *x, int *y)
 		wx = touch_position.x;
 		wy = touch_position.y;
 	}
-	SDL_Rect vp = mouse_viewport();
-	*x = vp.w > 0 && wx >= vp.x && wx < vp.x + vp.w ? (wx - vp.x) * sdl.w / vp.w : -1;
-	*y = vp.h > 0 && wy >= vp.y && wy < vp.y + vp.h ? (wy - vp.y) * sdl.h / vp.h : -1;
+	window_to_game(wx, wy, x, y);
 }
 
 void mouse_set_pos(int x, int y)
 {
-	SDL_Rect vp = mouse_viewport();
-	if (vp.w <= 0 || vp.h <= 0)
+	int ww, wh;
+	SDL_GetWindowSize(sdl.window, &ww, &wh);
+#ifdef __IOS__
+	gfx_update_screen_scale();
+#endif
+	SDL_Rect vp = sdl.viewport;
+	if (vp.w <= 0 || vp.h <= 0 || ww <= 0 || wh <= 0)
 		return;
 	touch_position_valid = false;
-	int wx = x * vp.w / sdl.w + vp.x;
-	int wy = y * vp.h / sdl.h + vp.y;
+	int wx = gfx_logical_to_window(x, sdl.w, vp.x, vp.w, sdl.drawable_w, ww);
+	int wy = gfx_logical_to_window(y, sdl.h, vp.y, vp.h, sdl.drawable_h, wh);
 	SDL_WarpMouseInWindow(sdl.window, wx, wy);
 }
 
@@ -319,11 +317,13 @@ static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 	touch_position = (SDL_Point){e->x, e->y};
 	touch_position_valid = true;
 	if (e->state == SDL_PRESSED) {
-		// Touch outside the viewport is treated as right-click.
-		SDL_Point p = { .x = e->x, .y = e->y };
-		SDL_Rect vp = mouse_viewport();
-		touch_button = e->button == SDL_BUTTON_RIGHT || !SDL_PointInRect(&p, &vp)
-			? VK_RBUTTON : VK_LBUTTON;
+		int x, y;
+		if (e->button == SDL_BUTTON_RIGHT)
+			touch_button = VK_RBUTTON;
+		else if (window_to_game(e->x, e->y, &x, &y))
+			touch_button = VK_LBUTTON;
+		else
+			return; // A tap on a letterbox bar must not open a menu or hit a control.
 		key_state[touch_button] = true;
 	} else if (touch_button) {
 		key_state[touch_button] = false;
@@ -668,6 +668,7 @@ static void handle_window_event(SDL_Event *e)
 		clear_touch_buttons();
 		break;
 	case SDL_WINDOWEVENT_SIZE_CHANGED:
+		clear_touch_buttons();
 		gfx_update_screen_scale();
 		gfx_swap();
 		break;
@@ -702,7 +703,13 @@ void handle_events(void)
 		case SDL_WINDOWEVENT:
 			handle_window_event(&e);
 			break;
+		case SDL_APP_WILLENTERBACKGROUND:
+			clear_touch_buttons();
+			long_touch_start_timestamp = 0;
+			key_state[VK_CONTROL] = false;
+			break;
 		case SDL_APP_DIDENTERFOREGROUND:
+			gfx_update_screen_scale();
 			gfx_swap();
 			break;
 		case SDL_KEYDOWN:

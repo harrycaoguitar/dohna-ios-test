@@ -36,6 +36,7 @@ struct sdl_private {
 		GLuint line_ibo;
 	} gl;
 	int w, h;
+	int drawable_w, drawable_h;
 	SDL_Rect viewport;
 	bool ms_active; /* mouse is active */
 };

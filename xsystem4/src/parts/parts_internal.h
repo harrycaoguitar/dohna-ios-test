@@ -553,6 +553,7 @@ extern struct parts_list parts_list;
 struct parts_controller_stack {
 	int nr_controllers;
 	int active;  // stack index or PARTS_CONTROLLER_SYSTEM_OVERLAY
+	bool saved_input[PARTS_CONTROLLER_STACK_MAX];
 };
 extern struct parts_controller_stack ctrl_stack;
 extern bool parts_multi_controller;

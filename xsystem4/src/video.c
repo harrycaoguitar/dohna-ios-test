@@ -30,6 +30,7 @@
 
 #include "gfx/gfx.h"
 #include "gfx/private.h"
+#include "gfx/viewport.h"
 #include "icon.h"
 #include "xsystem4.h"
 
@@ -258,7 +259,9 @@ int gfx_init(void)
 	sdl.format = SDL_AllocFormat(SDL_PIXELFORMAT_RGBA32);
 	Uint32 win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
 #ifdef __IOS__
-	win_flags |= SDL_WINDOW_FULLSCREEN;
+	// Keep the game canvas at its authored size; only the final presentation
+	// uses the full-resolution drawable.
+	win_flags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI;
 #endif
 	sdl.window =  SDL_CreateWindow("XSystem4",
 				       SDL_WINDOWPOS_UNDEFINED,
@@ -372,37 +375,8 @@ void gfx_toggle_fullscreen(void)
 
 void gfx_update_screen_scale(void)
 {
-	int display_w, display_h;
-	SDL_GL_GetDrawableSize(sdl.window, &display_w, &display_h);
-	if (display_w <= 0 || display_h <= 0) {
-		sdl.viewport = (SDL_Rect){0};
-		return;
-	}
-
-	if (display_w * sdl.h == display_h * sdl.w) {
-		// The aspect ratios are the same, just scale appropriately.
-		sdl.viewport.x = 0;
-		sdl.viewport.y = 0;
-		sdl.viewport.w = display_w;
-		sdl.viewport.h = display_h;
-		return;
-	}
-
-	double logical_aspect = (double)sdl.w / sdl.h;
-	double display_aspect = (double)display_w / display_h;
-	if (logical_aspect > display_aspect) {
-		// letterbox
-		sdl.viewport.w = display_w;
-		sdl.viewport.h = sdl.h * display_w / sdl.w;
-		sdl.viewport.x = 0;
-		sdl.viewport.y = (display_h - sdl.viewport.h) / 2;
-	} else {
-		// pillarbox (side bars)
-		sdl.viewport.w = sdl.w * display_h / sdl.h;
-		sdl.viewport.h = display_h;
-		sdl.viewport.x = (display_w - sdl.viewport.w) / 2;
-		sdl.viewport.y = 0;
-	}
+	SDL_GL_GetDrawableSize(sdl.window, &sdl.drawable_w, &sdl.drawable_h);
+	sdl.viewport = gfx_fit_viewport(sdl.w, sdl.h, sdl.drawable_w, sdl.drawable_h);
 }
 
 void gfx_set_wait_vsync(bool wait)
@@ -458,9 +432,17 @@ static void gfx_update_frame_rate_counter(void)
 
 void gfx_swap(void)
 {
+#ifdef __IOS__
+	// UIKit can reallocate drawable storage after dispatching resize events.
+	gfx_update_screen_scale();
+#endif
+	if (sdl.viewport.w <= 0 || sdl.viewport.h <= 0)
+		return;
 	glBindFramebuffer(GL_FRAMEBUFFER, window_fb);
-	glViewport(sdl.viewport.x, sdl.viewport.y, sdl.viewport.w, sdl.viewport.h);
-	gfx_clear();
+	SDL_Rect vp = sdl.viewport;
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glViewport(vp.x, sdl.drawable_h - vp.y - vp.h, vp.w, vp.h);
 
 	static mat4 wv_transform = MAT4(
 		2,  0, 0, -1,

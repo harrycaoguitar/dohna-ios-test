@@ -2271,6 +2271,9 @@ int PE_AddController(int controller_id)
 		VM_ERROR("controller stack overflow");
 
 	int no = ctrl_stack.nr_controllers++;
+	// A modal layer runs its own BeginInput/EndInput pair inside the
+	// caller's input loop (for example opening Config from the title).
+	ctrl_stack.saved_input[no] = PE_IsEnableInput();
 	ctrl_stack.active = no;
 	return no;
 }
@@ -2302,6 +2305,8 @@ void PE_RemoveController(struct page **erase_number_list, int controller_id)
 		PE_AddController(-1);
 	} else {
 		ctrl_stack.active = ctrl_stack.nr_controllers - 1;
+		if (parts_multi_controller)
+			PE_SetEnableInput(ctrl_stack.saved_input[ctrl_no]);
 	}
 }
 
