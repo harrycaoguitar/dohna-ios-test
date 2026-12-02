@@ -65,6 +65,7 @@ static mat4 world_view_transform = MAT4(
 
 static struct shader default_shader;
 
+static GLuint window_fb = 0;
 static GLuint main_surface_fb;
 static struct texture main_surface;
 static struct texture *view = &main_surface;
@@ -203,7 +204,7 @@ static bool gfx_initialized = false;
  */
 static void init_window_size(void)
 {
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(__IOS__)
 	int display_id = SDL_GetWindowDisplayIndex(sdl.window);
 	if (display_id < 0)
 		return;
@@ -252,12 +253,16 @@ int gfx_init(void)
 #endif
 
 	sdl.format = SDL_AllocFormat(SDL_PIXELFORMAT_RGBA32);
+	Uint32 win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+#ifdef __IOS__
+	win_flags |= SDL_WINDOW_FULLSCREEN;
+#endif
 	sdl.window =  SDL_CreateWindow("XSystem4",
 				       SDL_WINDOWPOS_UNDEFINED,
 				       SDL_WINDOWPOS_UNDEFINED,
 				       config.view_width,
 				       config.view_height,
-				       SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
+				       win_flags);
 	if (!sdl.window)
 		ERROR("SDL_CreateWindow failed: %s", SDL_GetError());
 
@@ -273,6 +278,11 @@ int gfx_init(void)
 	if (err != GLEW_OK && err != GLEW_ERROR_NO_GLX_DISPLAY)
 		ERROR("glewInit failed");
 #endif
+
+	// On iOS (UIKit/EAGL), SDL2 binds its own screen FBO (non-zero) instead of 0.
+	GLint default_fb = 0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &default_fb);
+	window_fb = (GLuint)default_fb;
 
 	SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
 	gl_initialize();
@@ -305,7 +315,11 @@ static void main_surface_init(int w, int h)
 
 	glGenTextures(1, &main_surface.handle);
 	glBindTexture(GL_TEXTURE_2D, main_surface.handle);
+#ifdef USE_GLES
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+#else
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+#endif
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glBindTexture(GL_TEXTURE_2D, 0);
@@ -432,7 +446,7 @@ static void gfx_update_frame_rate_counter(void)
 
 void gfx_swap(void)
 {
-	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, window_fb);
 	glViewport(sdl.viewport.x, sdl.viewport.y, sdl.viewport.w, sdl.viewport.h);
 	gfx_clear();
 
