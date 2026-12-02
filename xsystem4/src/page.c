@@ -221,14 +221,21 @@ void delete_page(int slot)
  */
 struct page *copy_page(struct page *src)
 {
+	static int copy_depth = 0;
 	if (!src)
 		return NULL;
 	struct page *dst = alloc_page(src->type, src->index, src->nr_vars);
 	dst->array = src->array;
 
+	if (copy_depth >= 32) {
+		memcpy(dst->values, src->values, sizeof(union vm_value) * src->nr_vars);
+		return dst;
+	}
+	copy_depth++;
 	for (int i = 0; i < src->nr_vars; i++) {
 		dst->values[i] = vm_copy(src->values[i], variable_type(src, i, NULL, NULL));
 	}
+	copy_depth--;
 	return dst;
 }
 
@@ -237,7 +244,7 @@ static enum ain_data_type elem_to_array_type(struct ain_type *t)
 	if (!t || !t->array_type)
 		return AIN_ARRAY_INT;
 	struct ain_type *elem = t->array_type;
-	while (elem && elem->data == AIN_WRAP && elem->array_type)
+	while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type)
 		elem = elem->array_type;
 	switch (elem->data) {
 	case AIN_STRUCT: return AIN_ARRAY_STRUCT;
@@ -260,8 +267,11 @@ int alloc_struct(int no)
 			heap[slot].page->values[i].i = alloc_struct(s->members[i].type.struc);
 		} else if (s->members[i].type.data == AIN_ARRAY) {
 			int aslot = heap_alloc_slot(VM_PAGE);
+			struct ain_type *elem = s->members[i].type.array_type;
+			while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type)
+				elem = elem->array_type;
 			struct page *ap = alloc_page(ARRAY_PAGE, elem_to_array_type(&s->members[i].type), 0);
-			ap->array.struct_type = s->members[i].type.struc;
+			ap->array.struct_type = (elem && elem->struc >= 0) ? elem->struc : s->members[i].type.struc;
 			ap->array.rank = 1;
 			heap_set_page(aslot, ap);
 			heap[slot].page->values[i].i = aslot;
@@ -486,6 +496,13 @@ struct page *array_popback(struct page *dst)
 		VM_ERROR("Tried popping from a multi-dimensional array");
 
 	union vm_value dims[1] = { (union vm_value) { .i = dst->nr_vars - 1 } };
+	if (dims[0].i == 0) {
+		struct page *np = alloc_page(ARRAY_PAGE, dst->a_type, 0);
+		np->array = dst->array;
+		delete_page_vars(dst);
+		free_page(dst);
+		return np;
+	}
 	dst = realloc_array(dst, 1, dims, dst->a_type, dst->array.struct_type, false);
 	return dst;
 }

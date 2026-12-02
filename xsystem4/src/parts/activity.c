@@ -19,12 +19,14 @@
 #include "system4.h"
 #include "system4/archive.h"
 #include "system4/buffer.h"
+#include "system4/ex.h"
 #include "system4/hashtable.h"
 #include "system4/little_endian.h"
 #include "system4/string.h"
 #include "system4/zlib.h"
 
 #include "asset_manager.h"
+#include "xsystem4.h"
 #include "parts.h"
 #include "parts_internal.h"
 #include "vm/page.h"
@@ -98,6 +100,7 @@ struct activity_functions {
 
 struct activity {
 	uint8_t *image;  // owns the strings that the other fields point to
+	struct ex *ex;   // owns strings for .pactex activities
 	int nr_parts;
 	struct activity_part *parts;
 	int nr_intents;
@@ -785,13 +788,265 @@ static void activity_free(struct activity *a)
 	free(a->functions);
 	free(a->end_keys);
 	free(a->image);
+	if (a->ex)
+		ex_free(a->ex);
 	free(a);
+}
+
+static int pactex_leaf_int(struct ex_tree *t, uint32_t idx, int dflt)
+{
+	if (!t || t->is_leaf || idx >= t->nr_children) return dflt;
+	struct ex_tree *c = &t->children[idx];
+	if (!c->is_leaf) return dflt;
+	if (c->leaf.value.type == EX_INT) return c->leaf.value.i;
+	if (c->leaf.value.type == EX_FLOAT) return (int)c->leaf.value.f;
+	return dflt;
+}
+
+static struct string *pactex_leaf_str(struct ex_tree *t, uint32_t idx)
+{
+	if (!t || t->is_leaf || idx >= t->nr_children) return NULL;
+	struct ex_tree *c = &t->children[idx];
+	if (!c->is_leaf || c->leaf.value.type != EX_STRING) return NULL;
+	return c->leaf.value.s;
+}
+
+static struct ex_list *pactex_leaf_list(struct ex_tree *t, uint32_t idx)
+{
+	if (!t || t->is_leaf || idx >= t->nr_children) return NULL;
+	struct ex_tree *c = &t->children[idx];
+	if (!c->is_leaf || c->leaf.value.type != EX_LIST) return NULL;
+	return c->leaf.value.list;
+}
+
+static int pactex_list_int(struct ex_list *l, uint32_t idx, int dflt)
+{
+	if (!l || idx >= l->nr_items) return dflt;
+	struct ex_value *v = &l->items[idx].value;
+	if (v->type == EX_INT) return v->i;
+	if (v->type == EX_FLOAT) return (int)v->f;
+	return dflt;
+}
+
+static float pactex_list_float(struct ex_list *l, uint32_t idx, float dflt)
+{
+	if (!l || idx >= l->nr_items) return dflt;
+	struct ex_value *v = &l->items[idx].value;
+	if (v->type == EX_FLOAT) return v->f;
+	if (v->type == EX_INT) return (float)v->i;
+	return dflt;
+}
+
+static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state)
+{
+	if (!st_tree || st_tree->is_leaf || st_tree->nr_children == 0)
+		return;
+	// Check by child structure (encoding-independent!)
+	// Rect sprite: 7 children (type, rect_mode, tl, tr, bl, br, surface_area)
+	if (st_tree->nr_children == 7) {
+		PE_SetComponentType(no, 25, state);
+		struct ex_list *tl = pactex_leaf_list(st_tree, 2);
+		struct ex_list *br = pactex_leaf_list(st_tree, 5);
+		int w = (tl && br) ? (int)(pactex_list_float(br, 0, 0) - pactex_list_float(tl, 0, 0)) : 0;
+		int h = (tl && br) ? (int)(pactex_list_float(br, 1, 0) - pactex_list_float(tl, 1, 0)) : 0;
+		if (w > 0 && h > 0)
+			PE_SetPartsRectangleDetectionSize(no, w, h, state);
+		return;
+	}
+	// CG sprite: [0]=type(str), [1]=surface_area(LIST[4]), [2]=cg_name(STR), [3]=deform(INT)
+	struct string *s2 = pactex_leaf_str(st_tree, 2);
+	if (s2 && st_tree->nr_children == 4 && pactex_leaf_list(st_tree, 1)) {
+		PE_SetComponentType(no, 11, state);
+		if (s2->size > 0) {
+			int deform = pactex_leaf_int(st_tree, 3, 0);
+			PE_SetPartsCG(no, s2, deform, state);
+		}
+		return;
+	}
+	// Flat sprite: [0]=type(str), [1]=surface_area(LIST[4]), [2]=flat_name(STR), ...
+	if (s2 && st_tree->nr_children >= 5 && pactex_leaf_list(st_tree, 1) && s2->size > 0) {
+		PE_SetComponentType(no, 20, state);
+		PE_SetPartsFlat(no, s2, state);
+		return;
+	}
+}
+
+static int pactex_count_parts(struct ex_tree *node)
+{
+	if (!node || node->is_leaf) return 0;
+	int count = 1;
+	// Find 子部件 tree (non-leaf child after 种类別情報, i.e., child whose own children are part trees)
+	for (uint32_t i = 40; i < node->nr_children; i++) {
+		struct ex_tree *c = &node->children[i];
+		if (!c->is_leaf && c->nr_children > 0 && !c->children[0].is_leaf) {
+			for (uint32_t j = 0; j < c->nr_children; j++)
+				count += pactex_count_parts(&c->children[j]);
+		}
+	}
+	return count;
+}
+
+static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent_no, int *cursor)
+{
+	int no = PE_GetFreeNumber();
+	struct parts *p = parts_get(no);
+	struct activity_part *ap = &a->parts[(*cursor)++];
+	ap->name = node->name ? node->name->text : "";
+	ap->number = no;
+
+	// Common properties (indices 0..43)
+	struct ex_list *pos = pactex_leaf_list(node, 0);
+	bool pos_for_rate = !!pactex_leaf_int(node, 34, 0);
+	if (pos) {
+		float px = pactex_list_float(pos, 0, 0);
+		float py = pactex_list_float(pos, 1, 0);
+		if (pos_for_rate) {
+			px *= (float)config.view_width;
+			py *= (float)config.view_height;
+		}
+		PE_SetPos(no, (int)px, (int)py);
+		PE_SetZ(no, pactex_list_int(pos, 2, 0));
+	}
+	PE_SetPartsOriginPosMode(no, pactex_leaf_int(node, 2, 1));
+	PE_SetShow(no, !!pactex_leaf_int(node, 5, 1));
+	PE_SetPartsMessageWindowShowLink(no, !!pactex_leaf_int(node, 7, 0));
+	PE_SetAlpha(no, pactex_leaf_int(node, 9, 255));
+
+	struct ex_list *addc = pactex_leaf_list(node, 10);
+	if (addc)
+		PE_SetAddColor(no, pactex_list_int(addc, 0, 0), pactex_list_int(addc, 1, 0), pactex_list_int(addc, 2, 0));
+	struct ex_list *mulc = pactex_leaf_list(node, 12);
+	if (mulc)
+		PE_SetMultiplyColor(no, pactex_list_int(mulc, 0, 255), pactex_list_int(mulc, 1, 255), pactex_list_int(mulc, 2, 255));
+	PE_SetPartsDrawFilter(no, pactex_leaf_int(node, 13, 0));
+
+	struct ex_list *scale = pactex_leaf_list(node, 14);
+	if (scale) {
+		PE_SetPartsMagX(no, pactex_list_float(scale, 0, 1.0f));
+		PE_SetPartsMagY(no, pactex_list_float(scale, 1, 1.0f));
+	}
+	struct ex_list *rot = pactex_leaf_list(node, 15);
+	if (rot) {
+		PE_SetPartsRotateX(no, pactex_list_float(rot, 0, 0.0f));
+		PE_SetPartsRotateY(no, pactex_list_float(rot, 1, 0.0f));
+		PE_SetPartsRotateZ(no, pactex_list_float(rot, 2, 0.0f));
+	}
+	struct ex_list *margin = pactex_leaf_list(node, 18);
+	if (margin)
+		PE_SetComponentMargin(no, pactex_list_int(margin, 0, 0), pactex_list_int(margin, 1, 0),
+			pactex_list_int(margin, 2, 0), pactex_list_int(margin, 3, 0));
+
+	struct string *link0 = pactex_leaf_str(node, 19);
+	if (link0 && link0->size > 0) ap->links[PACT_LINK_ALPHA_CLIPPER] = link0->text;
+	struct string *link1 = pactex_leaf_str(node, 20);
+	if (link1 && link1->size > 0) ap->links[PACT_LINK_ON_CURSOR_SHOW] = link1->text;
+	struct string *link2 = pactex_leaf_str(node, 21);
+	if (link2 && link2->size > 0) ap->links[PACT_LINK_SCROLL_POS_X] = link2->text;
+	struct string *link3 = pactex_leaf_str(node, 22);
+	if (link3 && link3->size > 0) ap->links[PACT_LINK_SCROLL_POS_Y] = link3->text;
+	struct string *link4 = pactex_leaf_str(node, 23);
+	if (link4 && link4->size > 0) ap->links[PACT_LINK_SCROLL_ALPHA] = link4->text;
+	struct string *link5 = pactex_leaf_str(node, 24);
+	if (link5 && link5->size > 0) ap->links[PACT_LINK_CHECKBOX_SHOW] = link5->text;
+
+	PE_SetClickable(no, !!pactex_leaf_int(node, 28, 0));
+	PE_SetPassCursor(no, !!pactex_leaf_int(node, 29, 0));
+
+	struct string *snd_hover = pactex_leaf_str(node, 38);
+	if (snd_hover && snd_hover->size > 0) PE_SetPartsSoundName(no, snd_hover, 2);
+	struct string *snd_click = pactex_leaf_str(node, 39);
+	if (snd_click && snd_click->size > 0) PE_SetPartsSoundName(no, snd_click, 3);
+
+	if (parent_no > 0)
+		PE_SetParentPartsNumber(no, parent_no);
+
+	// Scan children >= 40 for 种类別情報 and 子部件
+	for (uint32_t i = 40; i < node->nr_children; i++) {
+		struct ex_tree *c = &node->children[i];
+		if (c->is_leaf) continue;
+		if (c->nr_children > 0 && c->children[0].is_leaf && c->children[0].leaf.value.type == EX_STRING) {
+			// 种类別情報
+			if (c->nr_children == 5 && !c->children[2].is_leaf && !c->children[3].is_leaf && !c->children[4].is_leaf) {
+				// 低等级部件 (Sprite with 3 states: Normal, Hover, Down)
+				pactex_apply_sprite_state(no, &c->children[2], 1);
+				pactex_apply_sprite_state(no, &c->children[3], 2);
+				pactex_apply_sprite_state(no, &c->children[4], 3);
+			} else if (c->nr_children == 4 && pactex_leaf_list(c, 1) && pactex_leaf_list(c, 2)) {
+				// パネル (Panel: size [w, h], color [r, g, b, a])
+				PE_SetComponentType(no, 19, 1);
+				struct ex_list *sz = pactex_leaf_list(c, 1);
+				struct ex_list *col = pactex_leaf_list(c, 2);
+				int w = pactex_list_int(sz, 0, 0);
+				int h = pactex_list_int(sz, 1, 0);
+				if (w > 0 && h > 0) {
+					PE_AddCreateToPartsConstructionProcess(no, w, h, 1);
+					PE_AddFillWithAlphaToPartsConstructionProcess(no, 0, 0, w, h,
+						pactex_list_int(col, 0, 255), pactex_list_int(col, 1, 255),
+						pactex_list_int(col, 2, 255), pactex_list_int(col, 3, 255), 1);
+					PE_BuildPartsConstructionProcess(no, 1);
+				}
+			} else if (c->nr_children == 7 && pactex_leaf_list(c, 6)) {
+				// レイアウトボックス (LayoutBox)
+				PE_SetComponentType(no, PARTS_TYPE_LAYOUTBOX, 1);
+				struct ex_list *pad = pactex_leaf_list(c, 6);
+				PE_set_layoutbox_padding(no, pactex_list_int(pad, 0, 0), pactex_list_int(pad, 1, 0),
+					pactex_list_int(pad, 2, 0), pactex_list_int(pad, 3, 0));
+			} else if (c->nr_children == 16) {
+				// ボタン (Button)
+				PE_SetComponentType(no, PARTS_TYPE_BUTTON, 1);
+				struct ex_list *sz = pactex_leaf_list(c, 1);
+				if (sz)
+					PE_SetButtonSize(no, pactex_list_int(sz, 0, 100), pactex_list_int(sz, 1, 40));
+				struct string *txt = pactex_leaf_str(c, 13);
+				if (txt && txt->size > 0)
+					PE_SetButtonText(no, txt);
+				struct string *cg = pactex_leaf_str(c, 11);
+				if (cg && cg->size > 0)
+					PE_SetPartsCG(no, cg, 0, 1);
+			}
+		} else if (c->nr_children > 0 && !c->children[0].is_leaf) {
+			// 子部件
+			for (uint32_t j = 0; j < c->nr_children; j++) {
+				pactex_load_part(a, &c->children[j], no, cursor);
+			}
+		}
+	}
+	(void)p;
+	return no;
+}
+
+static struct activity *activity_read_pactex(uint8_t *bytes, size_t size)
+{
+	struct ex *ex = ex_read(bytes, size);
+	if (!ex)
+		return NULL;
+	if (ex->nr_blocks == 0 || ex->blocks[0].val.type != EX_TREE || !ex->blocks[0].val.tree) {
+		ex_free(ex);
+		return NULL;
+	}
+	struct ex_tree *act_tree = ex->blocks[0].val.tree;
+	int total = 0;
+	for (uint32_t i = 0; i < act_tree->nr_children; i++)
+		total += pactex_count_parts(&act_tree->children[i]);
+
+	struct activity *a = xcalloc(1, sizeof(*a));
+	a->ex = ex;
+	a->nr_parts = total;
+	a->parts = total ? xcalloc(total, sizeof(*a->parts)) : NULL;
+	int cursor = 0;
+	for (uint32_t i = 0; i < act_tree->nr_children; i++)
+		pactex_load_part(a, &act_tree->children[i], 0, &cursor);
+
+	activity_restore_links(a);
+	return a;
 }
 
 static struct activity *activity_read_bytes(uint8_t *bytes, size_t size)
 {
 	if (size <= 4)
 		return NULL;
+	if (memcmp(bytes, "HEAD", 4) == 0)
+		return activity_read_pactex(bytes, size);
 	uint32_t expected = LittleEndian_getDW(bytes, 0);
 	if (!expected)
 		return NULL;
@@ -850,16 +1105,47 @@ bool PE_ReleaseActivity(struct string *name, struct page **erase_number_list)
 	return true;
 }
 
+static struct archive_data *activity_load_asset(const char *filename)
+{
+	struct archive_data *data = asset_get_by_name(ASSET_PACT, filename, NULL);
+	if (data)
+		return data;
+	// System 4.3 (Dohna Dohna) passes "Scene/20_Title/Title/SceneLogo" while
+	// dohnadohnaPact.afa stores "Scene\\20_Title\\Title\\SceneLogo.pactex".
+	size_t len = strlen(filename);
+	char *buf = xmalloc(len + 16);
+	for (size_t i = 0; i <= len; i++)
+		buf[i] = (filename[i] == '/') ? '\\' : filename[i];
+	data = asset_get_by_name(ASSET_PACT, buf, NULL);
+	if (!data) {
+		strcpy(buf + len, ".pactex");
+		data = asset_get_by_name(ASSET_PACT, buf, NULL);
+	}
+	if (!data) {
+		strcpy(buf + len, ".pact");
+		data = asset_get_by_name(ASSET_PACT, buf, NULL);
+	}
+	free(buf);
+	return data;
+}
+
 bool PE_activity_is_exist_file(struct string *filename)
 {
-	return asset_exists_by_name(ASSET_PACT, filename->text, NULL);
+	if (asset_exists_by_name(ASSET_PACT, filename->text, NULL))
+		return true;
+	struct archive_data *data = activity_load_asset(filename->text);
+	if (data) {
+		archive_free_data(data);
+		return true;
+	}
+	return false;
 }
 
 bool PE_activity_read_file(struct string *name, struct string *filename)
 {
 	if (activity_get(name->text))
 		return false;
-	struct archive_data *data = asset_get_by_name(ASSET_PACT, filename->text, NULL);
+	struct archive_data *data = activity_load_asset(filename->text);
 	if (!data)
 		return false;
 	struct activity *a = activity_read_bytes(data->data, data->size);

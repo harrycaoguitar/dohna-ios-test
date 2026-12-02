@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "system4.h"
+#include "system4/ain.h"
 #include "system4/string.h"
 
 #include "vm.h"
@@ -101,7 +102,9 @@ void PE_PopMessage(void)
 int PE_GetMessageType(void)
 {
 	struct parts_message *msg = STAILQ_FIRST(&msg_queue);
-	return msg ? msg->type : 0;
+	if (msg)
+		return msg->type;
+	return AIN_VERSION_GTE(ain, 14, 0) ? -1 : 0;
 }
 
 int PE_GetMessagePartsNumber(void)

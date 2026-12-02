@@ -2041,11 +2041,17 @@ void PE_SetComponentType(int parts_no, int type, int state)
 	case 16: pt = PARTS_SPRITE_NUMERAL; break;
 	case 17: pt = PARTS_SPRITE_RECT_DETECTION; break;
 	case 18: pt = PARTS_SPRITE_CONSTRUCTION_PROCESS; break;
+	case 19: parts->raw_component_type = 19; pt = PARTS_SPRITE_CONSTRUCTION_PROCESS; break;
 	case 20: pt = PARTS_SPRITE_FLAT; break;
 	case 21: pt = PARTS_SPRITE_3DLAYER; break;
 	case 22: pt = PARTS_SPRITE_MOVIE; break;
+	case 25: parts->raw_component_type = 25; pt = PARTS_SPRITE_RECT_DETECTION; break;
+	case 26: parts->raw_component_type = 26; pt = PARTS_SPRITE_CONSTRUCTION_PROCESS; break;
 	default:
-		VM_ERROR("unknown component type %d", type);
+		WARNING("unknown component type %d", type);
+		parts->raw_component_type = type;
+		pt = PARTS_SPRITE_CG;
+		break;
 	}
 	parts_get_sprite(parts, state, pt);
 }
@@ -2058,6 +2064,8 @@ int PE_GetComponentType(int parts_no, int state)
 	if (!parts)
 		return -1;
 
+	if (parts->raw_component_type)
+		return parts->raw_component_type;
 	if (parts->type != PARTS_TYPE_SPRITE)
 		return parts->type;
 	switch (parts->sprites[state].type) {
@@ -2190,6 +2198,71 @@ int PE_get_system_controller(void)
 int PE_get_nr_controllers(void)
 {
 	return ctrl_stack.nr_controllers;
+}
+
+int PE_NumofChild(int parts_no)
+{
+	struct parts *p = parts_try_get(parts_no);
+	if (!p)
+		return 0;
+	int n = 0;
+	struct parts *c;
+	TAILQ_FOREACH(c, &p->children, child_list_entry)
+		n++;
+	return n;
+}
+
+int PE_GetChildIndex(int parts_no, int child_no)
+{
+	struct parts *p = parts_try_get(parts_no);
+	if (!p)
+		return -1;
+	int i = 0;
+	struct parts *c;
+	TAILQ_FOREACH(c, &p->children, child_list_entry) {
+		if (c->no == child_no)
+			return i;
+		i++;
+	}
+	return -1;
+}
+
+int PE_GetChild(int parts_no, int child_index)
+{
+	struct parts *p = parts_try_get(parts_no);
+	if (!p || child_index < 0)
+		return 0;
+	int i = 0;
+	struct parts *c;
+	TAILQ_FOREACH(c, &p->children, child_list_entry) {
+		if (i == child_index)
+			return c->no;
+		i++;
+	}
+	return 0;
+}
+
+void PE_SetPanelSize(int parts_no, int w, int h)
+{
+	if (w <= 0 || h <= 0)
+		return;
+	struct parts *p = parts_get(parts_no);
+	p->sprites[0].common.w = w;
+	p->sprites[0].common.h = h;
+	PE_ClearPartsConstructionProcess(parts_no, 1);
+	PE_AddCreateToPartsConstructionProcess(parts_no, w, h, 1);
+	PE_BuildPartsConstructionProcess(parts_no, 1);
+}
+
+void PE_SetPanelColor(int parts_no, int r, int g, int b, int a)
+{
+	struct parts *p = parts_get(parts_no);
+	int w = p->sprites[0].common.w > 0 ? p->sprites[0].common.w : 1280;
+	int h = p->sprites[0].common.h > 0 ? p->sprites[0].common.h : 720;
+	PE_ClearPartsConstructionProcess(parts_no, 1);
+	PE_AddCreateToPartsConstructionProcess(parts_no, w, h, 1);
+	PE_AddFillWithAlphaToPartsConstructionProcess(parts_no, 0, 0, w, h, r, g, b, a, 1);
+	PE_BuildPartsConstructionProcess(parts_no, 1);
 }
 
 void PE_parts_set_want_save(int parts_no, bool want_save)

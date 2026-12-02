@@ -22,6 +22,8 @@
 
 #include "xsystem4.h"
 #include "hll.h"
+#include "vm/heap.h"
+#include "vm/page.h"
 
 #include "system4/utfsjis.h"
 
@@ -702,6 +704,10 @@ MAIN_EX_NAME_FUNCTIONS(DEFINE_NAME_WRAPPER)
 #undef DEFINE_NAME_WRAPPER
 
 static void MainEXFile_PreLink(void);
+static int MainEXFile_V43_GetColAtFormatName(struct string *name, struct string *format, int id);
+static bool MainEXFile_V43_GetNodeNameList(struct string *path, struct page **list, int id);
+static bool MainEXFile_V43_GetEXNameList(struct string *path, struct page **list, int id);
+static bool MainEXFile_V43_GetFormatNameList(struct string *name, struct page **list, int id);
 
 HLL_LIBRARY(MainEXFile,
 	    HLL_EXPORT(_PreLink, MainEXFile_PreLink),
@@ -739,6 +745,7 @@ HLL_LIBRARY(MainEXFile,
 	    HLL_EXPORT(A2String, MainEXFile_A2String),
 	    HLL_EXPORT(GetRowAtIntKey, MainEXFile_GetRowAtIntKey),
 	    HLL_EXPORT(GetRowAtStringKey, MainEXFile_GetRowAtStringKey),
+	    HLL_EXPORT(GetColAtFormatName, MainEXFile_V43_GetColAtFormatName),
 	    HLL_EXPORT(IA2Int, MainEXFile_IA2Int),
 	    HLL_EXPORT(IA2Float, MainEXFile_IA2Float),
 	    HLL_EXPORT(IA2String, MainEXFile_IA2String),
@@ -751,7 +758,163 @@ HLL_LIBRARY(MainEXFile,
 	    HLL_EXPORT(GetNodeNameCount, MainEXFile_GetNodeNameCount),
 	    HLL_EXPORT(GetEXNameCount, MainEXFile_GetEXNameCount),
 	    HLL_EXPORT(GetNodeName, MainEXFile_GetNodeName),
-	    HLL_EXPORT(GetEXName, MainEXFile_GetEXName));
+	    HLL_EXPORT(GetEXName, MainEXFile_GetEXName),
+	    HLL_EXPORT(GetNodeNameList, MainEXFile_V43_GetNodeNameList),
+	    HLL_EXPORT(GetEXNameList, MainEXFile_V43_GetEXNameList),
+	    HLL_EXPORT(GetFormatNameList, MainEXFile_V43_GetFormatNameList));
+
+static int MainEXFile_V43_Row(struct string *name, int id) { (void)id; return MainEXFile_Row(MainEXFile_Handle(name)); }
+static int MainEXFile_V43_Col(struct string *name, int id) { (void)id; return MainEXFile_Col(MainEXFile_Handle(name)); }
+static int MainEXFile_V43_Type(struct string *name, int id) { (void)id; return MainEXFile_Type(MainEXFile_Handle(name)); }
+static int MainEXFile_V43_AType(struct string *name, int index, int id) { (void)id; return MainEXFile_AType(MainEXFile_Handle(name), index); }
+static int MainEXFile_V43_A2Type(struct string *name, int row, int col, int id) { (void)id; return MainEXFile_A2Type(MainEXFile_Handle(name), row, col); }
+static bool MainEXFile_V43_Exists(struct string *name, int id) { (void)id; return MainEXFile_Exists(MainEXFile_Handle(name)); }
+static bool MainEXFile_V43_AExists(struct string *name, int index, int id) { (void)id; return MainEXFile_AExists(MainEXFile_Handle(name), index); }
+static bool MainEXFile_V43_A2Exists(struct string *name, int row, int col, int id) { (void)id; return MainEXFile_A2Exists(MainEXFile_Handle(name), row, col); }
+static int MainEXFile_V43_Int(struct string *name, int def, int id) {
+	(void)id;
+	int v = def;
+	return MainEXFile_Int(MainEXFile_Handle(name), &v) ? v : def;
+}
+static float MainEXFile_V43_Float(struct string *name, float def, int id) {
+	(void)id;
+	float v = def;
+	return MainEXFile_Float(MainEXFile_Handle(name), &v) ? v : def;
+}
+static struct string *MainEXFile_V43_String(struct string *name, struct string *def, int id) {
+	(void)id;
+	struct string *v = string_ref(def ? def : &EMPTY_STRING);
+	if (!MainEXFile_String(MainEXFile_Handle(name), &v))
+		return v;
+	return v;
+}
+static int MainEXFile_V43_AInt(struct string *name, int index, int def, int id) {
+	(void)id;
+	int v = def;
+	return MainEXFile_AInt(MainEXFile_Handle(name), index, &v) ? v : def;
+}
+static float MainEXFile_V43_AFloat(struct string *name, int index, float def, int id) {
+	(void)id;
+	float v = def;
+	return MainEXFile_AFloat(MainEXFile_Handle(name), index, &v) ? v : def;
+}
+static struct string *MainEXFile_V43_AString(struct string *name, int index, struct string *def, int id) {
+	(void)id;
+	struct string *v = string_ref(def ? def : &EMPTY_STRING);
+	MainEXFile_AString(MainEXFile_Handle(name), index, &v);
+	return v;
+}
+static int MainEXFile_V43_A2Int(struct string *name, int row, int col, int def, int id) {
+	(void)id;
+	int v = def;
+	return MainEXFile_A2Int(MainEXFile_Handle(name), row, col, &v) ? v : def;
+}
+static float MainEXFile_V43_A2Float(struct string *name, int row, int col, float def, int id) {
+	(void)id;
+	float v = def;
+	return MainEXFile_A2Float(MainEXFile_Handle(name), row, col, &v) ? v : def;
+}
+static struct string *MainEXFile_V43_A2String(struct string *name, int row, int col, struct string *def, int id) {
+	(void)id;
+	struct string *v = string_ref(def ? def : &EMPTY_STRING);
+	MainEXFile_A2String(MainEXFile_Handle(name), row, col, &v);
+	return v;
+}
+static int MainEXFile_V43_GetRowAtIntKey(struct string *name, int key, int id) { (void)id; return MainEXFile_GetRowAtIntKey(MainEXFile_Handle(name), key); }
+static int MainEXFile_V43_GetRowAtStringKey(struct string *name, struct string *key, int id) { (void)id; return MainEXFile_GetRowAtStringKey(MainEXFile_Handle(name), key); }
+static int MainEXFile_V43_GetColAtFormatName(struct string *name, struct string *format, int id) {
+	(void)id;
+	if (!name || !format)
+		return -1;
+	int h = MainEXFile_Handle(name);
+	if (h <= 0 || (unsigned)h >= nr_handles || !handles[h] || handles[h]->type != EX_TABLE)
+		return -1;
+	struct ex_table *t = handles[h]->t;
+	if (!t || !t->fields)
+		return -1;
+	for (unsigned c = 0; c < t->nr_fields; c++) {
+		if (t->fields[c].name && !strcmp(t->fields[c].name->text, format->text))
+			return (int)c;
+	}
+	return -1;
+}
+static int MainEXFile_V43_GetNodeNameCount(struct string *path, int id) { (void)id; return MainEXFile_GetNodeNameCount(path); }
+static int MainEXFile_V43_GetEXNameCount(struct string *path, int id) { (void)id; return MainEXFile_GetEXNameCount(path); }
+static bool MainEXFile_V43_GetNodeName(struct string *path, int index, struct string **out, int id) { (void)id; return MainEXFile_GetNodeName(path, index, out); }
+static bool MainEXFile_V43_GetEXName(struct string *path, int index, struct string **out, int id) { (void)id; return MainEXFile_GetEXName(path, index, out); }
+
+static bool MainEXFile_V43_GetNodeNameList(struct string *path, struct page **list, int id)
+{
+	(void)id;
+	int cnt = MainEXFile_GetNodeNameCount(path);
+	if (cnt < 0)
+		return false;
+	struct page *arr = alloc_page(ARRAY_PAGE, AIN_ARRAY_STRING, cnt);
+	arr->array.struct_type = -1;
+	arr->array.rank = 1;
+	for (int i = 0; i < cnt; i++) {
+		struct string *s = NULL;
+		MainEXFile_GetNodeName(path, i, &s);
+		int sslot = heap_alloc_slot(VM_STRING);
+		heap[sslot].s = s ? s : string_ref(&EMPTY_STRING);
+		arr->values[i].i = sslot;
+	}
+	if (*list) {
+		delete_page_vars(*list);
+		free_page(*list);
+	}
+	*list = arr;
+	return true;
+}
+
+static bool MainEXFile_V43_GetEXNameList(struct string *path, struct page **list, int id)
+{
+	(void)id;
+	int cnt = MainEXFile_GetEXNameCount(path);
+	if (cnt < 0)
+		return false;
+	struct page *arr = alloc_page(ARRAY_PAGE, AIN_ARRAY_STRING, cnt);
+	arr->array.struct_type = -1;
+	arr->array.rank = 1;
+	for (int i = 0; i < cnt; i++) {
+		struct string *s = NULL;
+		MainEXFile_GetEXName(path, i, &s);
+		int sslot = heap_alloc_slot(VM_STRING);
+		heap[sslot].s = s ? s : string_ref(&EMPTY_STRING);
+		arr->values[i].i = sslot;
+	}
+	if (*list) {
+		delete_page_vars(*list);
+		free_page(*list);
+	}
+	*list = arr;
+	return true;
+}
+
+static bool MainEXFile_V43_GetFormatNameList(struct string *name, struct page **list, int id)
+{
+	(void)id;
+	int h = MainEXFile_Handle(name);
+	if (h <= 0 || (unsigned)h >= nr_handles || !handles[h] || handles[h]->type != EX_TABLE)
+		return false;
+	struct ex_table *t = handles[h]->t;
+	if (!t || !t->fields)
+		return false;
+	struct page *arr = alloc_page(ARRAY_PAGE, AIN_ARRAY_STRING, (int)t->nr_fields);
+	arr->array.struct_type = -1;
+	arr->array.rank = 1;
+	for (unsigned c = 0; c < t->nr_fields; c++) {
+		int sslot = heap_alloc_slot(VM_STRING);
+		heap[sslot].s = t->fields[c].name ? string_ref(t->fields[c].name) : string_ref(&EMPTY_STRING);
+		arr->values[c].i = sslot;
+	}
+	if (*list) {
+		delete_page_vars(*list);
+		free_page(*list);
+	}
+	*list = arr;
+	return true;
+}
 
 static void MainEXFile_PreLink(void)
 {
@@ -762,6 +925,34 @@ static void MainEXFile_PreLink(void)
 	if (row < 0 || ain->libraries[libno].functions[row].nr_arguments < 1 ||
 	    ain->libraries[libno].functions[row].arguments[0].type.data != AIN_STRING)
 		return;
+
+	if (ain->libraries[libno].functions[row].nr_arguments == 2) {
+		static_library_replace(&lib_MainEXFile, "Row", MainEXFile_V43_Row);
+		static_library_replace(&lib_MainEXFile, "Col", MainEXFile_V43_Col);
+		static_library_replace(&lib_MainEXFile, "Type", MainEXFile_V43_Type);
+		static_library_replace(&lib_MainEXFile, "AType", MainEXFile_V43_AType);
+		static_library_replace(&lib_MainEXFile, "A2Type", MainEXFile_V43_A2Type);
+		static_library_replace(&lib_MainEXFile, "Exists", MainEXFile_V43_Exists);
+		static_library_replace(&lib_MainEXFile, "AExists", MainEXFile_V43_AExists);
+		static_library_replace(&lib_MainEXFile, "A2Exists", MainEXFile_V43_A2Exists);
+		static_library_replace(&lib_MainEXFile, "Int", MainEXFile_V43_Int);
+		static_library_replace(&lib_MainEXFile, "Float", MainEXFile_V43_Float);
+		static_library_replace(&lib_MainEXFile, "String", MainEXFile_V43_String);
+		static_library_replace(&lib_MainEXFile, "AInt", MainEXFile_V43_AInt);
+		static_library_replace(&lib_MainEXFile, "AFloat", MainEXFile_V43_AFloat);
+		static_library_replace(&lib_MainEXFile, "AString", MainEXFile_V43_AString);
+		static_library_replace(&lib_MainEXFile, "A2Int", MainEXFile_V43_A2Int);
+		static_library_replace(&lib_MainEXFile, "A2Float", MainEXFile_V43_A2Float);
+		static_library_replace(&lib_MainEXFile, "A2String", MainEXFile_V43_A2String);
+		static_library_replace(&lib_MainEXFile, "GetRowAtIntKey", MainEXFile_V43_GetRowAtIntKey);
+		static_library_replace(&lib_MainEXFile, "GetRowAtStringKey", MainEXFile_V43_GetRowAtStringKey);
+		static_library_replace(&lib_MainEXFile, "GetColAtFormatName", MainEXFile_V43_GetColAtFormatName);
+		static_library_replace(&lib_MainEXFile, "GetNodeNameCount", MainEXFile_V43_GetNodeNameCount);
+		static_library_replace(&lib_MainEXFile, "GetEXNameCount", MainEXFile_V43_GetEXNameCount);
+		static_library_replace(&lib_MainEXFile, "GetNodeName", MainEXFile_V43_GetNodeName);
+		static_library_replace(&lib_MainEXFile, "GetEXName", MainEXFile_V43_GetEXName);
+		return;
+	}
 
 #define USE_NAME_WRAPPER(ret, name, params, args) \
 	static_library_replace(&lib_MainEXFile, #name, MainEXFile_Name_##name);

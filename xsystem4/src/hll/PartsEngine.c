@@ -15,6 +15,7 @@
  */
 
 #include <assert.h>
+#include <SDL.h>
 
 #include "system4/ain.h"
 #include "system4/string.h"
@@ -37,6 +38,23 @@ static void PartsEngine_ModuleFini(void)
 static void PartsEngine_Update(int passed_time, bool is_skip, bool message_window_show)
 {
 	PE_Update(passed_time, message_window_show);
+}
+
+static void PartsEngine_UpdateComponent_v43(int passed_time, int scaled_passed_time,
+		bool message_window_show, float mul_color_rate, float alpha_rate)
+{
+	(void)mul_color_rate;
+	(void)alpha_rate;
+	static uint32_t last_frame_ms = 0;
+	uint32_t now = SDL_GetTicks();
+	if (last_frame_ms && now - last_frame_ms < 16) {
+		SDL_Delay(16 - (now - last_frame_ms));
+		now = SDL_GetTicks();
+	}
+	last_frame_ms = now;
+	PE_Update(passed_time, message_window_show);
+	if (PE_IsMotion())
+		PE_UpdateMotionTime(scaled_passed_time, false);
 }
 
 static void PartsEngine_Update_Pascha3PC(struct string *xxx1, struct string *xxx2, int passed_time, bool is_skip, bool message_window_show)
@@ -391,6 +409,49 @@ static int PartsEngine_PartsFunc(int func_id, struct page **array_int,
 
 HLL_WARN_UNIMPLEMENTED(, void, PartsEngine, StopSoundWithoutSystemSound);
 
+static int PartsEngine_GetControllerIndex(int id) { return id; }
+static int PartsEngine_GetControllerID(int index) { return index; }
+static bool PartsEngine_ReadActivityFile(struct string *name, struct string *filename, bool edit)
+{
+	(void)edit;
+	return PE_activity_read_file(name, filename);
+}
+static bool PartsEngine_GetActivityParts(int index, struct string *name, struct string **parts_name, int *number)
+{
+	return PE_activity_get_parts(name, index, parts_name, number);
+}
+static struct string *PartsEngine_GetActivityPartsName(struct string *name, int number)
+{
+	struct string *s = NULL;
+	PE_activity_get_parts_name(name, number, &s);
+	return s ? s : string_ref(&EMPTY_STRING);
+}
+static bool PartsEngine_IsExistActivityEndKey(struct string *name, int key)
+{
+	int n = PE_activity_numof_end_key(name);
+	for (int i = 0; i < n; i++) {
+		if (PE_activity_get_end_key(name, i) == key)
+			return true;
+	}
+	return false;
+}
+
+static void PartsEngine_Parts_GetPartsSize(int parts_no, int *w, int *h, int state)
+{
+	if (w) *w = PE_GetPartsWidth(parts_no, state);
+	if (h) *h = PE_GetPartsHeight(parts_no, state);
+}
+
+static float PartsEngine_GetComponentMagX(int parts_no)
+{
+	return PE_GetPartsMagX(parts_no);
+}
+
+static float PartsEngine_GetComponentMagY(int parts_no)
+{
+	return PE_GetPartsMagY(parts_no);
+}
+
 static void PartsEngine_PreLink(void);
 
 HLL_LIBRARY(PartsEngine,
@@ -570,6 +631,29 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(IsExist, PE_IsExist),
 	    HLL_EXPORT(AddController, PE_AddController),
 	    HLL_EXPORT(RemoveController, PE_RemoveController),
+	    HLL_EXPORT(SetActiveController, PE_set_active_controller),
+	    HLL_EXPORT(GetActiveController, PE_get_active_controller),
+	    HLL_EXPORT(GetControllerIndex, PartsEngine_GetControllerIndex),
+	    HLL_EXPORT(GetControllerID, PartsEngine_GetControllerID),
+	    HLL_EXPORT(GetControllerLength, PE_get_nr_controllers),
+	    HLL_EXPORT(GetSystemOverlayController, PE_get_system_controller),
+	    HLL_EXPORT(IsExistActivity, PE_activity_is_loaded),
+	    HLL_EXPORT(ReadActivityFile, PartsEngine_ReadActivityFile),
+	    HLL_EXPORT(IsExistActivityFile, PE_activity_is_exist_file),
+	    HLL_EXPORT(NumofActivityParts, PE_activity_numof_parts),
+	    HLL_EXPORT(GetActivityParts, PartsEngine_GetActivityParts),
+	    HLL_EXPORT(IsExistActivityPartsByName, PE_activity_is_exist_parts_by_name),
+	    HLL_EXPORT(IsExistActivityPartsByNumber, PE_activity_is_exist_parts_by_number),
+	    HLL_EXPORT(GetActivityPartsNumber, PE_activity_get_parts_number),
+	    HLL_EXPORT(GetActivityPartsName, PartsEngine_GetActivityPartsName),
+	    HLL_EXPORT(IsExistActivityEndKey, PartsEngine_IsExistActivityEndKey),
+	    HLL_EXPORT(NumofActivityEndKey, PE_activity_numof_end_key),
+	    HLL_EXPORT(GetActivityEndKey, PE_activity_get_end_key),
+	    HLL_EXPORT(NumofChild, PE_NumofChild),
+	    HLL_EXPORT(GetChildIndex, PE_GetChildIndex),
+	    HLL_EXPORT(GetChild, PE_GetChild),
+	    HLL_EXPORT(SetPanelSize, PE_SetPanelSize),
+	    HLL_EXPORT(SetPanelColor, PE_SetPanelColor),
 	    HLL_EXPORT(UpdateComponent, PartsEngine_Update),
 	    HLL_EXPORT(Parts_SetThumbnailReductionSize, PE_SetThumbnailReductionSize),
 	    HLL_EXPORT(Parts_SetThumbnailMode, PE_SetThumbnailMode),
@@ -606,6 +690,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(GetComponentOriginPosMode, PE_GetPartsOriginPosMode),
 	    HLL_TODO_EXPORT(GetComponentWidth, PartsEngine_GetComponentWidth),
 	    HLL_TODO_EXPORT(GetComponentHeight, PartsEngine_GetComponentHeight),
+	    HLL_EXPORT(Parts_GetPartsSize, PartsEngine_Parts_GetPartsSize),
 	    HLL_EXPORT(Parts_GetPartsWidth, PE_GetPartsWidth),
 	    HLL_EXPORT(Parts_GetPartsHeight, PE_GetPartsHeight),
 	    HLL_EXPORT(SetComponentShow, PE_SetShow),
@@ -626,8 +711,8 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_TODO_EXPORT(GetComponentDrawFilter, PartsEngine_GetComponentDrawFilter),
 	    HLL_EXPORT(SetComponentMagX, PE_SetPartsMagX),
 	    HLL_EXPORT(SetComponentMagY, PE_SetPartsMagY),
-	    HLL_TODO_EXPORT(GetComponentMagX, PartsEngine_GetComponentMagX),
-	    HLL_TODO_EXPORT(GetComponentMagY, PartsEngine_GetComponentMagY),
+	    HLL_EXPORT(GetComponentMagX, PartsEngine_GetComponentMagX),
+	    HLL_EXPORT(GetComponentMagY, PartsEngine_GetComponentMagY),
 	    HLL_EXPORT(SetComponentRotateX, PE_SetPartsRotateX),
 	    HLL_EXPORT(SetComponentRotateY, PE_SetPartsRotateY),
 	    HLL_EXPORT(SetComponentRotateZ, PE_SetPartsRotateZ),
@@ -1008,6 +1093,11 @@ static void PartsEngine_PreLink(void)
 	if (fun && fun->nr_arguments == 5) {
 		static_library_replace(&lib_PartsEngine, "Update",
 				PartsEngine_Update_Pascha3PC);
+	}
+	fun = get_fun(libno, "UpdateComponent");
+	if (fun && fun->nr_arguments == 5) {
+		static_library_replace(&lib_PartsEngine, "UpdateComponent",
+				PartsEngine_UpdateComponent_v43);
 	}
 	fun = get_fun(libno, "AddMotionSound");
 	if (fun && fun->nr_arguments == 2 && fun->arguments[0].type.data == AIN_STRING) {

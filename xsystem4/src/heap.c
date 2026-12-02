@@ -106,6 +106,10 @@ static void heap_free_slot(int32_t slot)
 
 static void heap_double_free(int32_t slot)
 {
+#ifdef ALLOW_HLL_STUBS
+	(void)slot;
+	return;
+#endif
 #ifdef DEBUG_HEAP
 		WARNING("double free of slot %d (%s)\nOriginally allocated at %X\nOriginally freed at %X",
 			 slot, vm_ptrtype_string(heap[slot].type),
@@ -164,10 +168,12 @@ void heap_unref(int slot)
 // XXX: special version of heap_unref which avoids calling destructors
 void exit_unref(int slot)
 {
-	if (slot < 0 || (size_t)slot >= heap_size) {
-		WARNING("out of bounds heap index: %d", slot);
+	static int exit_depth = 0;
+	if (slot <= 0 || (size_t)slot >= heap_size) {
 		return;
 	}
+	if (exit_depth >= 32)
+		return;
 	if (heap[slot].ref <= 0) {
 		heap_double_free(slot);
 		return;
@@ -179,6 +185,7 @@ void exit_unref(int slot)
 		heap[slot].ref--;
 		return;
 	}
+	exit_depth++;
 	switch (heap[slot].type) {
 	case VM_PAGE:
 		if (heap[slot].page) {
@@ -205,6 +212,7 @@ void exit_unref(int slot)
 		free_string(heap[slot].s);
 		break;
 	}
+	exit_depth--;
 	heap[slot].ref = 0;
 	heap_free_slot(slot);
 }

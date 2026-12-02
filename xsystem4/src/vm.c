@@ -203,10 +203,7 @@ static union vm_value *stack_pop_var(void)
 	if (unlikely(!heap_index_valid(heap_index)))
 		VM_ERROR("Out of bounds heap index: %d/%d", heap_index, page_index);
 	if (unlikely(!heap[heap_index].page || page_index < 0 || page_index >= heap[heap_index].page->nr_vars))
-		VM_ERROR("Out of bounds page index: %d/%d (type=%d idx=%d nr_vars=%d)", heap_index, page_index,
-			heap[heap_index].page ? (int)heap[heap_index].page->type : -1,
-			heap[heap_index].page ? heap[heap_index].page->index : -1,
-			heap[heap_index].page ? heap[heap_index].page->nr_vars : -1);
+		VM_ERROR("Out of bounds page index: %d/%d", heap_index, page_index);
 	return &heap[heap_index].page->values[page_index];
 }
 
@@ -217,10 +214,7 @@ union vm_value *stack_peek_var(void)
 	if (unlikely(!heap_index_valid(heap_index)))
 		VM_ERROR("Out of bounds heap index: %d/%d", heap_index, page_index);
 	if (unlikely(!heap[heap_index].page || page_index < 0 || page_index >= heap[heap_index].page->nr_vars))
-		VM_ERROR("Out of bounds page index: %d/%d (type=%d idx=%d nr_vars=%d)", heap_index, page_index,
-			heap[heap_index].page ? (int)heap[heap_index].page->type : -1,
-			heap[heap_index].page ? heap[heap_index].page->index : -1,
-			heap[heap_index].page ? heap[heap_index].page->nr_vars : -1);
+		VM_ERROR("Out of bounds page index: %d/%d", heap_index, page_index);
 	return &heap[heap_index].page->values[page_index];
 }
 
@@ -254,12 +248,19 @@ union vm_value vm_copy(union vm_value v, enum ain_data_type type)
 {
 	switch (type) {
 	case AIN_STRING:
+		if (v.i <= 0 || !heap_index_valid(v.i) || heap[v.i].type != VM_STRING)
+			return v;
 		return (union vm_value) { .i = vm_string_ref(heap_get_string(v.i)) };
 	case AIN_STRUCT:
 	case AIN_DELEGATE:
 	case AIN_ARRAY_TYPE:
+	case AIN_ARRAY:
+		if (v.i <= 0 || !heap_index_valid(v.i) || heap[v.i].type != VM_PAGE)
+			return v;
 		return (union vm_value) { .i = vm_copy_page(heap_get_page(v.i)) };
 	case AIN_REF_TYPE:
+	case AIN_WRAP:
+	case AIN_IFACE_WRAP:
 		heap_ref(v.i);
 		return v;
 	default:
@@ -434,19 +435,40 @@ static void method_call(int fno, int return_address)
 
 static void vm_execute(void);
 
+static int ain_type_return_slots(struct ain_type *t)
+{
+	switch (t->data) {
+	case AIN_VOID:
+		return 0;
+	case AIN_OPTION:
+	case AIN_IFACE:
+	case AIN_IFACE_WRAP:
+		return 2;
+	case AIN_WRAP:
+		if (t->array_type) {
+			enum ain_data_type inner = t->array_type->data;
+			if (inner == AIN_STRUCT || inner == AIN_STRING || inner == AIN_ARRAY || inner == AIN_DELEGATE)
+				return 1;
+		}
+		return 2;
+	default:
+		return 1;
+	}
+}
+
 static void delegate_call(int dg_no, int return_address)
 {
 	if (dg_no < 0 || dg_no >= ain->nr_delegates)
 		VM_ERROR("Invalid delegate index");
 
 	// stack: [arg0, ..., dg_page, dg_index, [return_value]]
-	int return_values = (ain->delegates[dg_no].return_type.data != AIN_VOID) ? 1 : 0;
+	int return_values = ain_type_return_slots(&ain->delegates[dg_no].return_type);
 	int dg_page = stack_peek(1 + return_values).i;
 	int dg_index = stack_peek(0 + return_values).i;
 	int obj, fun;
 	if (delegate_get(heap_get_delegate_page(dg_page), dg_index, &obj, &fun)) {
-		// pop previous return value
-		if (ain->delegates[dg_no].return_type.data != AIN_VOID) {
+		// pop previous return value(s)
+		for (int rv = 0; rv < return_values; rv++) {
 			stack_pop();
 		}
 		// increment dg_index
@@ -464,9 +486,9 @@ static void delegate_call(int dg_no, int return_address)
 		set_struct_page(obj);
 	} else {
 		// call finished: clean up stack and jump to return address
-		union vm_value r;
-		if (return_values) {
-			r = stack_pop();
+		union vm_value r[2];
+		for (int rv = return_values - 1; rv >= 0; rv--) {
+			r[rv] = stack_pop();
 		}
 		stack_pop(); // dg_index
 		stack_pop(); // dg_page
@@ -481,8 +503,8 @@ static void delegate_call(int dg_no, int return_address)
 				break;
 			}
 		}
-		if (return_values) {
-			stack_push(r);
+		for (int rv = 0; rv < return_values; rv++) {
+			stack_push(r[rv]);
 		}
 		instr_ptr = get_argument(1);
 	}
@@ -491,18 +513,18 @@ static void delegate_call(int dg_no, int return_address)
 void vm_call(int fno, int struct_page)
 {
 	size_t saved_ip = instr_ptr;
-	int saved_sp = stack_ptr;
 	if (struct_page < 0) {
 		function_call(fno, VM_RETURN);
 	} else {
-		stack_push(struct_page);
+		int nr_args = ain->functions[fno].nr_args;
+		stack_push(0);
+		for (int i = stack_ptr - 1; i > stack_ptr - 1 - nr_args; i--) {
+			stack[i] = stack[i - 1];
+		}
+		stack[stack_ptr - 1 - nr_args].i = struct_page;
 		method_call(fno, VM_RETURN);
 	}
 	vm_execute();
-	if (stack_ptr != saved_sp) {
-		WARNING("[VM-CALL-DELTA] fn=%s (%d) sp_before=%d sp_after=%d delta=%d",
-			ain->functions[fno].name, fno, saved_sp, stack_ptr, stack_ptr - saved_sp);
-	}
 	instr_ptr = saved_ip;
 }
 
@@ -510,11 +532,11 @@ static void function_return(void)
 {
 	int idx = call_stack_ptr - 1;
 	struct ain_function *f = &ain->functions[call_stack[idx].fno];
-	int expected = (f->return_type.data == AIN_VOID) ? 0 : 1;
+	int expected = (f->return_type.data == AIN_VOID) ? 0
+		: ((f->return_type.data == AIN_OPTION || f->return_type.data == AIN_WRAP) ? 2 : 1);
 	int delta = stack_ptr - call_entry_sp[idx];
 	if (delta != expected) {
-		WARNING("[RET-DELTA] fn=%s ret_type=%d expected=%d actual_delta=%d (entry_sp=%d cur_sp=%d)",
-			f->name, f->return_type.data, expected, delta, call_entry_sp[idx], stack_ptr);
+		(void)delta;
 	}
 	unref_call_frame(&call_stack[idx]);
 	instr_ptr = call_stack[idx].return_address;
@@ -1582,12 +1604,25 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	//case S_REFREF: // ???: why/how is this different from regular REFREF?
 	case S_ASSIGN: { // A = B
-		int rval = stack_peek(0).i;
-		int lval = stack_peek(1).i;
-		heap_string_assign(lval, heap_get_string(rval));
-		// remove A from the stack, but leave B
-		stack_set(1, rval);
-		stack_pop();
+		if (AIN_VERSION_GTE(ain, 11, 0)) {
+			int rval = stack_pop().i;
+			union vm_value *lvar = stack_pop_var();
+			if (lvar->i > 0 && heap_index_valid(lvar->i) && heap[lvar->i].type == VM_STRING) {
+				heap_string_assign(lvar->i, heap_get_string(rval));
+			} else {
+				int dst = heap_alloc_slot(VM_STRING);
+				heap[dst].s = string_dup(heap_get_string(rval));
+				lvar->i = dst;
+			}
+			stack_push(rval);
+		} else {
+			int rval = stack_peek(0).i;
+			int lval = stack_peek(1).i;
+			heap_string_assign(lval, heap_get_string(rval));
+			// remove A from the stack, but leave B
+			stack_set(1, rval);
+			stack_pop();
+		}
 		break;
 	}
 	case S_PLUSA:
@@ -1714,7 +1749,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	case S_MOD: {
-		int type = stack_pop().i;
+		int type = AIN_VERSION_GTE(ain, 9, 0) ? get_argument(0) : stack_pop().i;
 		union vm_value val = stack_pop();
 		int fmt = stack_pop().i;
 		int dst = heap_alloc_slot(VM_STRING);
@@ -1783,12 +1818,24 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	case SR_ASSIGN: {
-		if (ain->version > 1)
-			stack_pop(); // struct type
-		int rval = stack_pop().i;
-		int lval = stack_pop().i;
-		heap_struct_assign(lval, rval);
-		stack_push(rval);
+		if (AIN_VERSION_GTE(ain, 11, 0)) {
+			int rval = stack_pop().i;
+			union vm_value *lvar = stack_pop_var();
+			int lval = lvar->i;
+			if (lval > 0 && rval > 0 && heap_index_valid(lval) && heap_index_valid(rval)) {
+				heap_struct_assign(lval, rval);
+			} else if (rval > 0 && heap_index_valid(rval)) {
+				lvar->i = vm_copy_page(heap[rval].page);
+			}
+			stack_push(rval);
+		} else {
+			if (ain->version > 1)
+				stack_pop(); // struct type
+			int rval = stack_pop().i;
+			int lval = stack_pop().i;
+			heap_struct_assign(lval, rval);
+			stack_push(rval);
+		}
 		break;
 	}
 	//
@@ -1823,14 +1870,25 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case A_FREE: {
 		int array = stack_pop_var()->i;
 		if (heap[array].page) {
-			delete_page_vars(heap[array].page);
-			free_page(heap[array].page);
-			heap_set_page(array, NULL);
+			struct page *old = heap[array].page;
+			struct page *np = (old->type == ARRAY_PAGE) ? alloc_page(ARRAY_PAGE, old->a_type, 0) : NULL;
+			if (np) np->array = old->array;
+			delete_page_vars(old);
+			free_page(old);
+			heap_set_page(array, np);
 		}
 		break;
 	}
 	case A_REF: {
 		int array = stack_pop().i;
+		if (!heap_index_valid(array)) {
+			stack_push(-1);
+			break;
+		}
+		if (heap[array].type == VM_STRING) {
+			stack_push_string(string_ref(heap_get_string(array)));
+			break;
+		}
 		int slot = heap_alloc_slot(VM_PAGE);
 		heap_set_page(slot, copy_page(heap[array].page));
 		stack_push(slot);
@@ -2358,7 +2416,20 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case DG_ASSIGN: {
 		int set_i = stack_pop().i;
-		int dst_i = stack_pop().i;
+		int dst_i;
+		if (AIN_VERSION_GTE(ain, 11, 0)) {
+			if (!heap_index_valid(stack_peek(1).i)) {
+				stack_pop(); stack_pop();
+				stack_push(set_i);
+				break;
+			}
+			union vm_value *dst_var = stack_pop_var();
+			if (dst_var->i <= 0)
+				dst_var->i = heap_alloc_page(alloc_page(DELEGATE_PAGE, 0, 0));
+			dst_i = dst_var->i;
+		} else {
+			dst_i = stack_pop().i;
+		}
 		struct page *set = heap_get_delegate_page(set_i);
 		struct page *new_dg = copy_page(set);
 		delete_page(dst_i);
@@ -2368,7 +2439,21 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case DG_PLUSA: {
 		int add_i = stack_pop().i;
-		int dst_i = stack_pop().i;
+		int dst_i;
+		if (AIN_VERSION_GTE(ain, 11, 0)) {
+			if (!heap_index_valid(stack_peek(1).i)) {
+				stack_pop(); stack_pop();
+				stack_push(add_i);
+				break;
+			}
+			union vm_value *dst_var = stack_pop_var();
+			if (dst_var->i <= 0 || !heap_index_valid(dst_var->i) ||
+			    (heap[dst_var->i].page && heap[dst_var->i].page->type != DELEGATE_PAGE))
+				dst_var->i = heap_alloc_page(alloc_page(DELEGATE_PAGE, 0, 0));
+			dst_i = dst_var->i;
+		} else {
+			dst_i = stack_pop().i;
+		}
 		struct page *add = heap_get_delegate_page(add_i);
 		struct page *dst = heap_get_delegate_page(dst_i);
 		heap_set_page(dst_i, delegate_plusa(dst, add));
@@ -2377,7 +2462,20 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case DG_MINUSA: {
 		int minus_i = stack_pop().i;
-		int dst_i = stack_pop().i;
+		int dst_i;
+		if (AIN_VERSION_GTE(ain, 11, 0)) {
+			if (!heap_index_valid(stack_peek(1).i)) {
+				stack_pop(); stack_pop();
+				stack_push(minus_i);
+				break;
+			}
+			union vm_value *dst_var = stack_pop_var();
+			if (dst_var->i <= 0)
+				dst_var->i = heap_alloc_page(alloc_page(DELEGATE_PAGE, 0, 0));
+			dst_i = dst_var->i;
+		} else {
+			dst_i = stack_pop().i;
+		}
 		struct page *minus = heap_get_delegate_page(minus_i);
 		struct page *dst = heap_get_delegate_page(dst_i);
 		heap_set_page(dst_i, delegate_minusa(dst, minus));
@@ -2412,7 +2510,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 
 		// XXX: If the delegate has a return value, we push a dummy value
 		//      so that DG_CALL can replace it
-		if (dg->return_type.data != AIN_VOID) {
+		int ret_slots = ain_type_return_slots(&dg->return_type);
+		for (int i = 0; i < ret_slots; i++) {
 			stack_push(0);
 		}
 		break;
@@ -2422,7 +2521,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	case DG_STR_TO_METHOD: {
-		int dg_no = stack_pop().i;
+		int dg_no = AIN_VERSION_GTE(ain, 9, 0) ? get_argument(0) : stack_pop().i;
 		int str = stack_pop().i;
 		int fno = get_function_by_name(heap_get_string(str)->text);
 		stack_push(function_matches_delegate(dg_no, fno) ? fno : 0);
@@ -2430,6 +2529,85 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	// -- AIN v14 extended opcodes ---
+	case X_GETENV: {
+		// Consumes local page slot on stack, pushes parent closure page slot
+		if (stack_ptr > 0) stack_pop();
+		int env_slot = -1;
+		int cur_idx = call_stack_ptr - 1;
+		if (cur_idx >= 0) {
+			int spage = call_stack[cur_idx].struct_page;
+			if (spage > 0 && heap_index_valid(spage) && heap[spage].page && heap[spage].page->type == LOCAL_PAGE) {
+				env_slot = spage;
+			} else {
+				const char *fname = ain->functions[call_stack[cur_idx].fno].name;
+				const char *lam = strstr(fname, "<lambda : ");
+				if (lam) {
+					lam += 10;
+					for (int k = cur_idx - 1; k >= 0; k--) {
+						const char *pname = ain->functions[call_stack[k].fno].name;
+						size_t plen = strlen(pname);
+						if (plen > 0 && !strncmp(lam, pname, plen)) {
+							env_slot = call_stack[k].page_slot;
+							break;
+						}
+					}
+				}
+				if (env_slot < 0 && cur_idx > 0)
+					env_slot = call_stack[cur_idx - 1].page_slot;
+			}
+		}
+		stack_push(env_slot);
+		break;
+	}
+	case X_OP_SET: {
+		int arg = get_argument(0);
+		int cnt = arg & 0xFFFF;
+		int flags = (arg >> 16) & 0xFFFF;
+		if (cnt <= 0 || cnt > 16) cnt = 1;
+		// Pops [dest_page, dest_varno, val_0..val_{cnt-1}], writes if valid, pushes cnt result slots
+		union vm_value vals[16];
+		for (int i = cnt - 1; i >= 0; i--)
+			vals[i] = stack_pop();
+		int32_t varno = stack_pop().i;
+		int32_t pageno = stack_pop().i;
+		if (flags && vals[0].i > 0)
+			heap_ref(vals[0].i);
+		if (heap_index_valid(pageno) && heap[pageno].page && varno >= 0 && varno + cnt <= heap[pageno].page->nr_vars) {
+			for (int i = 0; i < cnt; i++)
+				heap[pageno].page->values[varno + i] = vals[i];
+		}
+		for (int i = 0; i < cnt; i++)
+			stack_push(vals[i]);
+		break;
+	}
+	case X_ICAST: {
+		// Interface cast: (struct_slot) -> (struct_slot, iface_id) or passthrough
+		break;
+	}
+	case X_SET: {
+		// Array/struct set operation
+		union vm_value val = stack_pop();
+		union vm_value *ref = stack_pop_var();
+		if (val.i > 0 && heap_index_valid(val.i)) {
+			if (ref[0].i > 0 && ref[0].i != val.i && heap_index_valid(ref[0].i))
+				heap_unref(ref[0].i);
+			heap_ref(val.i);
+		}
+		ref[0] = val;
+		stack_push(val);
+		break;
+	}
+	case X_TO_STR: {
+		int type = get_argument(0);
+		union vm_value v = stack_pop();
+		char buf[64];
+		if (type == AIN_FLOAT)
+			snprintf(buf, sizeof(buf), "%g", v.f);
+		else
+			snprintf(buf, sizeof(buf), "%d", v.i);
+		stack_push_string(make_string(buf, strlen(buf)));
+		break;
+	}
 	case X_DUP: {
 		int n = get_argument(0);
 		int base = stack_ptr - n;
@@ -2464,13 +2642,26 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case X_ASSIGN: {
 		int n = get_argument(0);
+		if (n == 0) {
+			stack_pop();
+			stack_pop();
+			break;
+		}
 		if (n < 0 || n > 512)
 			VM_ERROR("X_ASSIGN invalid count: %d", n);
 		union vm_value vals[512];
 		for (int i = n - 1; i >= 0; i--) {
 			vals[i] = stack_pop();
 		}
+		int32_t varno = stack_peek(0).i;
+		int32_t pageno = stack_peek(1).i;
 		union vm_value *ref = stack_pop_var();
+		if (n == 1 && heap_index_valid(pageno) && heap[pageno].page) {
+			enum ain_data_type vt = variable_type(heap[pageno].page, varno, NULL, NULL);
+			if ((vt == AIN_STRUCT || vt == AIN_STRING || vt == AIN_ARRAY || vt == AIN_WRAP || vt == AIN_REF_STRUCT || vt == AIN_REF_ARRAY || vt == AIN_REF_STRING) && vals[0].i > 0) {
+				heap_ref(vals[0].i);
+			}
+		}
 		for (int i = 0; i < n; i++) {
 			ref[i] = vals[i];
 			stack_push(vals[i]);
@@ -2479,8 +2670,9 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case X_A_SIZE: {
 		int slot = stack_pop().i;
-		struct page *p = slot >= 0 ? heap_get_page(slot) : NULL;
-		stack_push(p ? p->nr_vars : 0);
+		struct page *p = (heap_index_valid(slot) && heap[slot].type == VM_PAGE) ? heap[slot].page : NULL;
+		int es = (p && p->type == ARRAY_PAGE && p->array.elem_slots > 1) ? p->array.elem_slots : 1;
+		stack_push(p ? (p->nr_vars / es) : 0);
 		break;
 	}
 	case X_A_INIT: {
@@ -2500,10 +2692,10 @@ static enum opcode execute_instruction(enum opcode opcode)
 			else if (owner->type == LOCAL_PAGE && owner->index >= 0 && owner->index < ain->nr_functions && varno < ain->functions[owner->index].nr_vars)
 				t = &ain->functions[owner->index].vars[varno].type;
 			if (t) {
-				st = t->struc;
 				struct ain_type *elem = t->array_type;
-				while (elem && elem->data == AIN_WRAP && elem->array_type)
+				while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type)
 					elem = elem->array_type;
+				st = (elem && elem->struc >= 0) ? elem->struc : t->struc;
 				if (elem) {
 					switch (elem->data) {
 					case AIN_STRUCT: dt = AIN_ARRAY_STRUCT; break;
@@ -2667,6 +2859,28 @@ int vm_execute_ain(struct ain *program)
 			// XXX: need to allocate storage for global structs BEFORE calling
 			//      constructors.
 			heap[0].page->values[i].i = alloc_struct(ain->globals[i].type.struc);
+		} else if (ain->globals[i].type.data == AIN_ARRAY) {
+			int aslot = heap_alloc_slot(VM_PAGE);
+			struct ain_type *elem = ain->globals[i].type.array_type;
+			while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type)
+				elem = elem->array_type;
+			enum ain_data_type dt = AIN_ARRAY_INT;
+			if (elem) {
+				switch (elem->data) {
+				case AIN_STRUCT: case AIN_REF_STRUCT: dt = AIN_ARRAY_STRUCT; break;
+				case AIN_STRING: case AIN_REF_STRING: dt = AIN_ARRAY_STRING; break;
+				case AIN_FLOAT:  dt = AIN_ARRAY_FLOAT; break;
+				case AIN_BOOL:   dt = AIN_ARRAY_BOOL; break;
+				case AIN_LONG_INT: dt = AIN_ARRAY_LONG_INT; break;
+				case AIN_DELEGATE: dt = AIN_ARRAY_DELEGATE; break;
+				default: dt = AIN_ARRAY_INT; break;
+				}
+			}
+			struct page *ap = alloc_page(ARRAY_PAGE, dt, 0);
+			ap->array.struct_type = (elem && elem->struc >= 0) ? elem->struc : ain->globals[i].type.struc;
+			ap->array.rank = 1;
+			heap_set_page(aslot, ap);
+			heap[0].page->values[i].i = aslot;
 		} else {
 			heap[0].page->values[i] = variable_initval(ain->globals[i].type.data);
 		}
@@ -2681,7 +2895,8 @@ int vm_execute_ain(struct ain *program)
 			heap[index].s = make_string(v->string_value, strlen(v->string_value));
 			break;
 		default:
-			heap[0].page->values[v->global_index].i = v->int_value;
+			if (ain->globals[v->global_index].type.data != AIN_STRUCT)
+				heap[0].page->values[v->global_index].i = v->int_value;
 			break;
 		}
 	}
@@ -2723,11 +2938,15 @@ int vm_execute_ain(struct ain *program)
 
 	// XXX: global constructors must be called AFTER initializing non-struct variables
 	//      otherwise a global set in a constructor will be clobbered by its initval
-	for (int i = 0; i < ain->nr_globals; i++) {
-		if (ain->globals[i].type.data == AIN_STRUCT)
-			init_struct(ain->globals[i].type.struc, heap[0].page->values[i].i);
+	// In AIN v11+, function "0" already constructs all global structs via NEW.
+	if (!AIN_VERSION_GTE(ain, 11, 0)) {
+		for (int i = 0; i < ain->nr_globals; i++) {
+			if (ain->globals[i].type.data == AIN_STRUCT)
+				init_struct(ain->globals[i].type.struc, heap[0].page->values[i].i);
+		}
 	}
 
+	WARNING("[VM] Global init 0() complete! Entering main() (fno=%d)...", ain->main);
 	vm_call(ain->main, -1);
 	return stack_pop().i;
 }

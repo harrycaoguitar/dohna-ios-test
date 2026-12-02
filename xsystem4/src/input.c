@@ -689,16 +689,26 @@ void handle_events(void)
 		case SDL_MOUSEWHEEL:
 			wheel_dir = e.wheel.y;
 			break;
-		case SDL_FINGERDOWN:
-			if (SDL_GetNumTouchFingers(e.tfinger.touchId) >= 2) {
+		case SDL_FINGERDOWN: {
+			static bool two_finger_tap_pending = false;
+			static Uint32 two_finger_down_ts = 0;
+			int nf = SDL_GetNumTouchFingers(e.tfinger.touchId);
+			if (nf >= 2) {
 				// The user is about to start a multi-touch gesture.
 				key_state[VK_LBUTTON] = false;
 				key_state[VK_RBUTTON] = false;
 				deferred_synthetic_mouse_event.timestamp = 0;
 				long_touch_start_timestamp = 0;
 				scroll_gesture_y = -1.0f;
+				if (nf == 2) {
+					two_finger_tap_pending = true;
+					two_finger_down_ts = e.tfinger.timestamp;
+				} else {
+					two_finger_tap_pending = false;
+				}
 				break;
 			}
+			two_finger_tap_pending = false;
 			long_touch_start_timestamp = e.tfinger.timestamp;
 			// Movement within this rect (1% of the screen size from the touch
 			// start position) will be ignored.
@@ -719,6 +729,25 @@ void handle_events(void)
 		case SDL_FINGERUP:
 			long_touch_start_timestamp = 0;
 			key_state[VK_CONTROL] = false;
+			if (two_finger_tap_pending && SDL_GetNumTouchFingers(e.tfinger.touchId) == 0) {
+				two_finger_tap_pending = false;
+				if (e.tfinger.timestamp - two_finger_down_ts < 400) {
+					// 2-finger tap on iPad -> Right-Click (cancel / open menu)
+					SDL_Event rclick;
+					memset(&rclick, 0, sizeof(rclick));
+					rclick.type = SDL_MOUSEBUTTONDOWN;
+					rclick.button.button = SDL_BUTTON_RIGHT;
+					rclick.button.state = SDL_PRESSED;
+					int mx = 0, my = 0;
+					SDL_GetMouseState(&mx, &my);
+					rclick.button.x = mx;
+					rclick.button.y = my;
+					SDL_PushEvent(&rclick);
+					rclick.type = SDL_MOUSEBUTTONUP;
+					rclick.button.state = SDL_RELEASED;
+					SDL_PushEvent(&rclick);
+				}
+			}
 			break;
 		case SDL_MULTIGESTURE:
 			if (e.mgesture.numFingers == 2) {
@@ -726,10 +755,13 @@ void handle_events(void)
 					scroll_gesture_y = e.mgesture.y;
 				float dy = scroll_gesture_y - e.mgesture.y;
 				if (dy * dy > SCROLL_GESTURE_SENSITIVITY * SCROLL_GESTURE_SENSITIVITY) {
+					two_finger_tap_pending = false;
 					wheel_dir = dy < 0 ? 1 : -1;  // Swipe up to scroll down.
 					scroll_gesture_y = e.mgesture.y;
 				}
 			}
+			break;
+		}
 		case SDL_CONTROLLERDEVICEADDED:
 			if (e.cdevice.which < MAX_CONTROLLERS)
 				controllers[e.cdevice.which] = SDL_GameControllerOpen(e.cdevice.which);

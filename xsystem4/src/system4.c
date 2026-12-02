@@ -633,6 +633,10 @@ int main(int argc, char *argv[])
 	if (!(ain = ain_open(ainfile, &err))) {
 		ERROR("%s", ain_strerror(err));
 	}
+	if (AIN_VERSION_GTE(ain, 14, 0) && config.view_width == 800 && config.view_height == 600) {
+		config.view_width = 1280;
+		config.view_height = 720;
+	}
 
 	if (audit) {
 		ain_audit(stdout, ain);

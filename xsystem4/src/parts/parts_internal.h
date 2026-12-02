@@ -503,6 +503,7 @@ struct parts {
 	int no;
 	int delegate_index;
 	int sprite_deform;
+	int raw_component_type;
 	bool clickable;
 	bool pass_cursor;
 	bool lock_input_state;
