@@ -1884,10 +1884,10 @@ void PE_SetParentPartsNumber(int parts_no, int parent_parts_no)
 
 int PE_GetParentPartsNumber(int parts_no)
 {
-	struct parts *parts = parts_get(parts_no);
-	if (parts->parent)
+	struct parts *parts = parts_try_get(parts_no);
+	if (parts && parts->parent)
 		return parts->parent->no;
-	return -1;
+	return AIN_VERSION_GTE(ain, 14, 0) ? 0 : -1;
 }
 
 bool PE_SetPartsGroupNumber(possibly_unused int PartsNumber, possibly_unused int GroupNumber)

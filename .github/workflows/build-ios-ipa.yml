@@ -19,7 +19,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ios-deps
-          key: ios-arm64-deps-v1-${{ runner.os }}
+          key: ios-arm64-deps-v2-${{ runner.os }}
 
       - name: Install build tools (Meson / Ninja / CMake / Flex / Bison)
         run: |
@@ -76,9 +76,31 @@ jobs:
           cmake -S libjpeg-turbo -B build-jpeg "${COMMON_CMAKE_ARGS[@]}" -DENABLE_SHARED=OFF -DWITH_TURBOJPEG=ON -DWITH_TOOLS=OFF
           cmake --build build-jpeg --target install -j$(sysctl -n hw.ncpu)
 
-          # 6. libsndfile
+          # 6. libogg + libvorbis + libsndfile (full OGG/Vorbis BGM & Voice support on iOS)
+          git clone --depth 1 --branch v1.3.5 https://github.com/xiph/ogg.git
+          cmake -S ogg -B build-ogg "${COMMON_CMAKE_ARGS[@]}" -DBUILD_TESTING=OFF -DINSTALL_DOCS=OFF
+          cmake --build build-ogg --target install -j$(sysctl -n hw.ncpu)
+
+          git clone --depth 1 --branch v1.3.7 https://github.com/xiph/vorbis.git
+          cmake -S vorbis -B build-vorbis "${COMMON_CMAKE_ARGS[@]}" \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH="$PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DOGG_INCLUDE_DIR="$PREFIX/include" \
+            -DOGG_LIBRARY="$PREFIX/lib/libogg.a"
+          cmake --build build-vorbis --target install -j$(sysctl -n hw.ncpu)
+
           git clone --depth 1 --branch 1.2.2 https://github.com/libsndfile/libsndfile.git
-          cmake -S libsndfile -B build-sndfile "${COMMON_CMAKE_ARGS[@]}" -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DENABLE_EXTERNAL_LIBS=OFF
+          cmake -S libsndfile -B build-sndfile "${COMMON_CMAKE_ARGS[@]}" \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH="$PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF \
+            -DENABLE_EXTERNAL_LIBS=ON -DENABLE_MPEG=OFF
           cmake --build build-sndfile --target install -j$(sysctl -n hw.ncpu)
 
           # 7. cglm
@@ -103,7 +125,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ios-deps
-          key: ios-arm64-deps-v1-${{ runner.os }}
+          key: ios-arm64-deps-v2-${{ runner.os }}
 
       - name: Patch xsystem4 entry point for iOS launcher
         run: |
@@ -141,6 +163,7 @@ jobs:
           APP_DIR="Payload/xsystem4-ipad.app"
           mkdir -p "$APP_DIR/shaders" "$APP_DIR/fonts"
           cp ios-port/Info.plist "$APP_DIR/Info.plist"
+          cp ios-port/icons/*.png "$APP_DIR/" 2>/dev/null || true
           cp -R xsystem4/shaders/* "$APP_DIR/shaders/"
           cp -R xsystem4/fonts/* "$APP_DIR/fonts/"
           cp build-ios/src/xsystem4 "$APP_DIR/xsystem4-ipad"

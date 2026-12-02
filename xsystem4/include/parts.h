@@ -353,12 +353,27 @@ void PE_SetFlatUpdateSpeedRate(int parts_no, float rate, int state);
 // button.c
 void PE_SetButtonSize(int parts_no, int width, int height);
 void PE_SetButtonEnable(int parts_no, bool enabled);
+bool PE_IsButtonEnable(int parts_no);
 void PE_SetButtonText(int parts_no, struct string *text);
+struct string *PE_GetButtonText(int parts_no);
+void PE_SetButtonPixelDecide(int parts_no, bool pixel_decide);
+bool PE_IsButtonPixelDecide(int parts_no);
+void PE_SetButtonCGName(int parts_no, struct string *cg_name);
+struct string *PE_GetButtonCGName(int parts_no);
+void PE_SetButtonFlatName(int parts_no, struct string *flat_name);
+struct string *PE_GetButtonFlatName(int parts_no);
 
 // checkbox.c
 void PE_CheckBoxChecked(int parts_no, bool checked);
 bool PE_IsCheckBoxChecked(int parts_no);
 void PE_SetCheckBoxColor(int parts_no, int r, int g, int b);
+void PE_SetCheckBoxSize(int parts_no, int width, int height);
+void PE_SetCheckBoxCGName(int parts_no, struct string *cg_name);
+struct string *PE_GetCheckBoxCGName(int parts_no);
+void PE_SetCheckBoxFlatName(int parts_no, struct string *flat_name);
+struct string *PE_GetCheckBoxFlatName(int parts_no);
+void PE_SetCheckBoxText(int parts_no, struct string *text);
+struct string *PE_GetCheckBoxText(int parts_no);
 
 // scrollbar.c
 void PE_SetVScrollbarTotalSize(int parts_no, int size);
@@ -407,6 +422,7 @@ bool PE_activity_get_parts(struct string *name, int index, struct string **parts
 bool PE_activity_is_exist_parts_by_name(struct string *name, struct string *parts_name);
 bool PE_activity_is_exist_parts_by_number(struct string *name, int number);
 int PE_activity_get_parts_number(struct string *name, struct string *parts_name);
+bool PE_activity_remove_parts(struct string *name, struct string *parts_name);
 void PE_activity_get_parts_name(struct string *name, int number, struct string **parts_name);
 bool PE_activity_is_exist_file(struct string *filename);
 bool PE_activity_is_exist_intent_data(struct string *name, struct string *parts_name);

@@ -165,3 +165,68 @@ void PE_SetCheckBoxColor(int parts_no, int r, int g, int b)
 	cb->style.b = b;
 	parts_checkbox_rebuild(parts);
 }
+
+void PE_SetCheckBoxSize(int parts_no, int width, int height)
+{
+	struct parts *parts = parts_get(parts_no);
+	struct parts_checkbox *cb = parts_get_checkbox(parts);
+	if (cb->style.w == width && cb->style.h == height)
+		return;
+	cb->style.w = width;
+	cb->style.h = height;
+	parts_checkbox_rebuild(parts);
+}
+
+void PE_SetCheckBoxCGName(int parts_no, struct string *name)
+{
+	struct parts *parts = parts_get(parts_no);
+	struct parts_checkbox *cb = parts_get_checkbox(parts);
+	if (!name) name = &EMPTY_STRING;
+	if (!strcmp(cb->style.cg_name->text, name->text))
+		return;
+	free_string(cb->style.cg_name);
+	cb->style.cg_name = string_dup(name);
+	parts_checkbox_rebuild(parts);
+}
+
+struct string *PE_GetCheckBoxCGName(int parts_no)
+{
+	struct parts_checkbox *cb = parts_get_checkbox(parts_get(parts_no));
+	return string_ref(cb->style.cg_name);
+}
+
+void PE_SetCheckBoxFlatName(int parts_no, struct string *name)
+{
+	struct parts *parts = parts_get(parts_no);
+	struct parts_checkbox *cb = parts_get_checkbox(parts);
+	if (!name) name = &EMPTY_STRING;
+	if (!strcmp(cb->style.flat_name->text, name->text))
+		return;
+	free_string(cb->style.flat_name);
+	cb->style.flat_name = string_dup(name);
+	parts_checkbox_rebuild(parts);
+}
+
+struct string *PE_GetCheckBoxFlatName(int parts_no)
+{
+	struct parts_checkbox *cb = parts_get_checkbox(parts_get(parts_no));
+	return string_ref(cb->style.flat_name);
+}
+
+void PE_SetCheckBoxText(int parts_no, struct string *text)
+{
+	struct parts *parts = parts_get(parts_no);
+	struct parts_checkbox *cb = parts_get_checkbox(parts);
+	if (!text) text = &EMPTY_STRING;
+	if (!strcmp(cb->style.text->text, text->text))
+		return;
+	free_string(cb->style.text);
+	cb->style.text = string_dup(text);
+	parts_checkbox_rebuild(parts);
+}
+
+struct string *PE_GetCheckBoxText(int parts_no)
+{
+	struct parts_checkbox *cb = parts_get_checkbox(parts_get(parts_no));
+	return string_ref(cb->style.text);
+}

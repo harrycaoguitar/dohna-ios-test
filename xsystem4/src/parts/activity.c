@@ -863,68 +863,94 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 			PE_SetPartsRectangleDetectionSize(no, w, h, state);
 		return;
 	}
-	// CG sprite: [0]=type(str), [1]=cg_name(STR), [2]=deform(INT), [3]=surface_area(LIST[4])
-	struct string *s1 = pactex_leaf_str(st_tree, 1);
-	struct ex_list *sa3 = pactex_leaf_list(st_tree, 3);
-	if (s1 && st_tree->nr_children == 4 && sa3) {
-		PE_SetComponentType(no, 19, state);
-		if (s1->size > 0) {
-			int deform = pactex_leaf_int(st_tree, 2, 0);
-			PE_SetPartsCG(no, s1, deform, state);
+	// CG sprite: 4 children in any order — [0]=type(STR), plus cg_name(STR), deform(INT), surface_area(LIST[4])
+	if (st_tree->nr_children == 4) {
+		struct string *cg_name = NULL;
+		struct ex_list *sa = NULL;
+		int deform = 0;
+		for (uint32_t k = 1; k < 4; k++) {
+			if (!st_tree->children[k].is_leaf) continue;
+			struct ex_value *v = &st_tree->children[k].leaf.value;
+			if (v->type == EX_STRING) cg_name = v->s;
+			else if (v->type == EX_INT) deform = v->i;
+			else if (v->type == EX_LIST) sa = v->list;
 		}
-		int sw = pactex_list_int(sa3, 2, 0);
-		int sh = pactex_list_int(sa3, 3, 0);
-		if (sw > 0 && sh > 0) {
-			struct parts *p = parts_get(no);
-			parts_set_surface_area(p, &p->sprites[state - 1].common,
-				pactex_list_int(sa3, 0, 0), pactex_list_int(sa3, 1, 0), sw, sh);
-		}
-		return;
-	}
-	// Text sprite (文本部件): 11-12 children
-	// [0]=type, [3]=align, [4]=surface_area, [5]=text, [nr_children-2]=text_style(n=8)
-	if (st_tree->nr_children >= 11 && st_tree->nr_children <= 13 &&
-	    !st_tree->children[st_tree->nr_children - 2].is_leaf &&
-	    st_tree->children[st_tree->nr_children - 2].nr_children >= 8) {
-		PE_SetComponentType(no, 21, state);
-		struct parts *p = parts_get(no);
-		struct parts_text *t = parts_get_text(p, state - 1);
-		struct ex_tree *style = &st_tree->children[st_tree->nr_children - 2];
-		t->ts.face = pactex_leaf_int(style, 0, 0);
-		t->ts.size = pactex_leaf_int(style, 1, 24);
-		struct ex_list *fc = pactex_leaf_list(style, 2);
-		if (fc) {
-			t->ts.color = (SDL_Color){
-				pactex_list_int(fc, 0, 255),
-				pactex_list_int(fc, 1, 255),
-				pactex_list_int(fc, 2, 255), 255
-			};
-		}
-		t->ts.bold_width = pactex_leaf_float(style, 3, 0.0f);
-		text_style_set_edge_width(&t->ts, pactex_leaf_float(style, 4, 0.0f));
-		struct ex_list *ec = pactex_leaf_list(style, 5);
-		if (ec) {
-			t->ts.edge_color = (SDL_Color){
-				pactex_list_int(ec, 0, 0),
-				pactex_list_int(ec, 1, 0),
-				pactex_list_int(ec, 2, 0), 255
-			};
-		}
-		t->ts.font_spacing = pactex_leaf_int(style, 6, 0);
-		t->line_space = pactex_leaf_int(style, 7, 12);
-		struct ex_list *sa = pactex_leaf_list(st_tree, 4);
-		if (sa) {
+		if (cg_name && sa) {
+			PE_SetComponentType(no, 19, state);
+			if (cg_name->size > 0)
+				PE_SetPartsCG(no, cg_name, deform, state);
 			int sw = pactex_list_int(sa, 2, 0);
 			int sh = pactex_list_int(sa, 3, 0);
-			if (sw > 0 && sh > 0)
-				PE_SetPartsTextSurfaceArea(no, pactex_list_int(sa, 0, 0), pactex_list_int(sa, 1, 0), sw, sh, state);
+			if (sw > 0 && sh > 0) {
+				struct parts *p = parts_get(no);
+				parts_set_surface_area(p, &p->sprites[state - 1].common,
+					pactex_list_int(sa, 0, 0), pactex_list_int(sa, 1, 0), sw, sh);
+			}
+			return;
 		}
-		struct string *txt = pactex_leaf_str(st_tree, 5);
-		if (txt && txt->size > 0)
-			PE_SetText(no, txt, state);
-		return;
+	}
+	// Text sprite (文本部件): 10-14 children in any order, containing a style subtree (nr_children >= 8)
+	if (st_tree->nr_children >= 10 && st_tree->nr_children <= 14) {
+		struct ex_tree *style = NULL;
+		struct ex_list *sa = NULL;
+		struct string *txt = NULL;
+		for (uint32_t k = 1; k < st_tree->nr_children; k++) {
+			struct ex_tree *ck = &st_tree->children[k];
+			if (!ck->is_leaf && ck->nr_children >= 8 && !style) {
+				style = ck;
+			} else if (ck->is_leaf) {
+				struct ex_value *v = &ck->leaf.value;
+				if (v->type == EX_LIST && v->list && v->list->nr_items == 4 && !sa)
+					sa = v->list;
+				else if (v->type == EX_STRING && v->s && !txt)
+					txt = v->s;
+			}
+		}
+		if (style) {
+			PE_SetComponentType(no, 21, state);
+			struct parts *p = parts_get(no);
+			struct parts_text *t = parts_get_text(p, state - 1);
+			// Find style fields safely (supports both Layout A: [2]=fc and Layout B: [4]=fc)
+			bool style_b = (!pactex_leaf_list(style, 2) && pactex_leaf_list(style, 4));
+			int face = pactex_leaf_int(style, style_b ? 2 : 0, 0);
+			int fsize = pactex_leaf_int(style, style_b ? 3 : 1, 24);
+			t->ts.face = (face == 0 || face == 1) ? face : 0;
+			t->ts.size = (fsize >= 6 && fsize <= 200) ? fsize : 24;
+			struct ex_list *fc = pactex_leaf_list(style, style_b ? 4 : 2);
+			if (fc) {
+				t->ts.color = (SDL_Color){
+					pactex_list_int(fc, 0, 255),
+					pactex_list_int(fc, 1, 255),
+					pactex_list_int(fc, 2, 255), 255
+				};
+			}
+			float bw = pactex_leaf_float(style, style_b ? 5 : 3, 0.0f);
+			float ew = pactex_leaf_float(style, style_b ? 6 : 4, 0.0f);
+			t->ts.bold_width = (bw >= 0.0f && bw <= 16.0f) ? bw : 0.0f;
+			text_style_set_edge_width(&t->ts, (ew >= 0.0f && ew <= 16.0f) ? ew : 0.0f);
+			struct ex_list *ec = pactex_leaf_list(style, style_b ? 7 : 5);
+			if (ec) {
+				t->ts.edge_color = (SDL_Color){
+					pactex_list_int(ec, 0, 0),
+					pactex_list_int(ec, 1, 0),
+					pactex_list_int(ec, 2, 0), 255
+				};
+			}
+			t->ts.font_spacing = pactex_leaf_int(style, style_b ? 0 : 6, 0);
+			t->line_space = pactex_leaf_int(style, style_b ? 1 : 7, 12);
+			if (sa) {
+				int sw = pactex_list_int(sa, 2, 0);
+				int sh = pactex_list_int(sa, 3, 0);
+				if (sw > 0 && sh > 0)
+					PE_SetPartsTextSurfaceArea(no, pactex_list_int(sa, 0, 0), pactex_list_int(sa, 1, 0), sw, sh, state);
+			}
+			if (txt && txt->size > 0)
+				PE_SetText(no, txt, state);
+			return;
+		}
 	}
 	// Flat sprite: [0]=type(str), [1]=flat_name(STR) or [2]=flat_name(STR)
+	struct string *s1 = pactex_leaf_str(st_tree, 1);
 	struct string *s2 = pactex_leaf_str(st_tree, 2);
 	if (st_tree->nr_children >= 5) {
 		struct string *fn = (s1 && s1->size > 0) ? s1 : (s2 && s2->size > 0 ? s2 : NULL);
@@ -1037,19 +1063,26 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 				pactex_apply_sprite_state(no, &c->children[2], 1);
 				pactex_apply_sprite_state(no, &c->children[3], 2);
 				pactex_apply_sprite_state(no, &c->children[4], 3);
-			} else if (c->nr_children == 4 && pactex_leaf_list(c, 1) && pactex_leaf_list(c, 2)) {
-				// パネル (Panel: size [w, h], color [r, g, b, a])
-				PE_SetComponentType(no, 14, 1);
-				struct ex_list *sz = pactex_leaf_list(c, 1);
-				struct ex_list *col = pactex_leaf_list(c, 2);
-				int w = pactex_list_int(sz, 0, 0);
-				int h = pactex_list_int(sz, 1, 0);
-				if (w > 0 && h > 0) {
-					PE_AddCreateToPartsConstructionProcess(no, w, h, 1);
-					PE_AddFillWithAlphaToPartsConstructionProcess(no, 0, 0, w, h,
-						pactex_list_int(col, 0, 255), pactex_list_int(col, 1, 255),
-						pactex_list_int(col, 2, 255), pactex_list_int(col, 3, 255), 1);
-					PE_BuildPartsConstructionProcess(no, 1);
+			} else if (c->nr_children == 4) {
+				// パネル (Panel: size [w, h], color [r, g, b, a] in any child order)
+				struct ex_list *sz = NULL, *col = NULL;
+				for (uint32_t k = 1; k < 4; k++) {
+					struct ex_list *l = pactex_leaf_list(c, k);
+					if (!l) continue;
+					if (l->nr_items == 2 && !sz) sz = l;
+					else if (l->nr_items >= 3 && !col) col = l;
+				}
+				if (sz && col) {
+					PE_SetComponentType(no, 14, 1);
+					int w = pactex_list_int(sz, 0, 0);
+					int h = pactex_list_int(sz, 1, 0);
+					if (w > 0 && h > 0) {
+						PE_AddCreateToPartsConstructionProcess(no, w, h, 1);
+						PE_AddFillWithAlphaToPartsConstructionProcess(no, 0, 0, w, h,
+							pactex_list_int(col, 0, 255), pactex_list_int(col, 1, 255),
+							pactex_list_int(col, 2, 255), pactex_list_int(col, 3, 255), 1);
+						PE_BuildPartsConstructionProcess(no, 1);
+					}
 				}
 			} else if (c->nr_children == 7 && pactex_leaf_list(c, 6)) {
 				// レイアウトボックス (LayoutBox)
@@ -1061,32 +1094,33 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 				PE_set_layoutbox_padding(no, pactex_list_int(pad, 0, 0), pactex_list_int(pad, 1, 0),
 					pactex_list_int(pad, 2, 0), pactex_list_int(pad, 3, 0));
 			} else if (c->nr_children == 16) {
-				// ボタン (Button):
-				// [0]=type, [1]=cg_name, [2]=size[w,h], [3]=enabled, [4]=color[r,g,b],
-				// [5]=font_face, [6]=font_size, [7]=font_color[r,g,b], [8]=bold,
-				// [9]=edge_width, [10]=edge_color[r,g,b], [11]=flat_name, [12]=text,
-				// [13]=text_align, [14]=font_spacing, [15]=line_space
+				// ボタン (Button) — supports both Pactex child orders:
+				// Layout A (c[1]==EX_STRING): [1]=cg, [2]=sz, [3]=en, [4]=col, [5]=face, [6]=fsize,
+				//   [7]=fcol, [8]=bold, [9]=edge, [10]=ecol, [11]=flat, [12]=txt, [13]=align, [14]=fspace, [15]=lspace
+				// Layout B (c[1]==EX_INT): [1]=fspace, [2]=lspace, [3]=face, [4]=fsize, [5]=fcol,
+				//   [6]=bold, [7]=edge, [8]=ecol, [9]=txt, [10]=cg, [11]=align, [12]=sz, [13]=en, [14]=col, [15]=flat
+				bool layout_b = (c->children[1].is_leaf && c->children[1].leaf.value.type == EX_INT);
 				struct parts_button *button = parts_get_button(p);
 				struct parts_button_style *s = &button->style;
-				struct string *cg = pactex_leaf_str(c, 1);
-				struct ex_list *sz = pactex_leaf_list(c, 2);
-				struct ex_list *col = pactex_leaf_list(c, 4);
-				struct ex_list *fcol = pactex_leaf_list(c, 7);
-				struct ex_list *ecol = pactex_leaf_list(c, 10);
-				struct string *flat = pactex_leaf_str(c, 11);
-				struct string *txt = pactex_leaf_str(c, 12);
+				struct string *cg = pactex_leaf_str(c, layout_b ? 10 : 1);
+				struct ex_list *sz = pactex_leaf_list(c, layout_b ? 12 : 2);
+				struct ex_list *col = pactex_leaf_list(c, layout_b ? 14 : 4);
+				struct ex_list *fcol = pactex_leaf_list(c, layout_b ? 5 : 7);
+				struct ex_list *ecol = pactex_leaf_list(c, layout_b ? 8 : 10);
+				struct string *flat = pactex_leaf_str(c, layout_b ? 15 : 11);
+				struct string *txt = pactex_leaf_str(c, layout_b ? 9 : 12);
 				if (sz) {
 					s->w = pactex_list_int(sz, 0, 100);
 					s->h = pactex_list_int(sz, 1, 40);
 				}
-				button->enabled = !!pactex_leaf_int(c, 3, 1);
+				button->enabled = !!pactex_leaf_int(c, layout_b ? 13 : 3, 1);
 				if (col) {
 					s->r = pactex_list_int(col, 0, 200);
 					s->g = pactex_list_int(col, 1, 200);
 					s->b = pactex_list_int(col, 2, 200);
 				}
-				s->font.face = pactex_leaf_int(c, 5, 0);
-				s->font.size = pactex_leaf_int(c, 6, 32);
+				s->font.face = pactex_leaf_int(c, layout_b ? 3 : 5, 0);
+				s->font.size = pactex_leaf_int(c, layout_b ? 4 : 6, 32);
 				if (fcol) {
 					s->font.color = (SDL_Color){
 						pactex_list_int(fcol, 0, 255),
@@ -1094,8 +1128,8 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 						pactex_list_int(fcol, 2, 255), 255
 					};
 				}
-				s->font.bold_width = pactex_leaf_float(c, 8, 0.0f);
-				text_style_set_edge_width(&s->font, pactex_leaf_float(c, 9, 0.0f));
+				s->font.bold_width = pactex_leaf_float(c, layout_b ? 6 : 8, 0.0f);
+				text_style_set_edge_width(&s->font, pactex_leaf_float(c, layout_b ? 7 : 9, 0.0f));
 				if (ecol) {
 					s->font.edge_color = (SDL_Color){
 						pactex_list_int(ecol, 0, 0),
@@ -1109,9 +1143,9 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 				s->flat_name = flat ? string_ref(flat) : string_ref(&EMPTY_STRING);
 				free_string(s->text);
 				s->text = txt ? string_ref(txt) : string_ref(&EMPTY_STRING);
-				s->text_align = pactex_leaf_int(c, 13, 5);
-				s->font.font_spacing = pactex_leaf_int(c, 14, 0);
-				s->line_space = pactex_leaf_int(c, 15, 12);
+				s->text_align = pactex_leaf_int(c, layout_b ? 11 : 13, 5);
+				s->font.font_spacing = pactex_leaf_int(c, layout_b ? 1 : 14, 0);
+				s->line_space = pactex_leaf_int(c, layout_b ? 2 : 15, 12);
 				parts_button_rebuild(p);
 			} else if (c->nr_children == 22 && pactex_leaf_list(c, 6)) {
 				// メッセージウィンドウ (MessageWindow):
@@ -1356,6 +1390,22 @@ int PE_activity_get_parts_number(struct string *name, struct string *parts_name)
 {
 	struct activity *a = activity_get(name->text);
 	return a ? activity_part_number(a, parts_name->text) : 0;
+}
+
+bool PE_activity_remove_parts(struct string *name, struct string *parts_name)
+{
+	struct activity *a = activity_get(name->text);
+	if (!a)
+		return false;
+	for (int i = 0; i < a->nr_parts; i++) {
+		if (!strcmp(a->parts[i].name, parts_name->text)) {
+			PE_ReleaseParts(a->parts[i].number);
+			a->parts[i].name = "";
+			a->parts[i].number = 0;
+			return true;
+		}
+	}
+	return false;
 }
 
 void PE_activity_get_parts_name(struct string *name, int number, struct string **parts_name)

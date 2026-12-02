@@ -787,41 +787,59 @@ void hll_call(int libno, int fno, int type_arg)
 				return;
 			}
 		}
-		if (!strcmp(f->name, "Find") && f->nr_arguments >= 2) {
-			if (f->nr_arguments == 2 && f->arguments[1].type.data == 95) {
-				int pred_fno = stack_pop().i;
-				int pred_obj = stack_pop().i;
-				int slot = stack_pop().i;
-				struct page *p = safe_get_array(slot);
-				int found = -1;
-				if (p && pred_fno > 0 && pred_fno < ain->nr_functions) {
-					for (int i = 0; i < p->nr_vars; i++) {
-						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
-							heap_ref(p->values[i].i);
-						stack_push(p->values[i]);
-						vm_call(pred_fno, pred_obj);
-						if (stack_pop().i) { found = i; break; }
-					}
-				}
-				stack_push(found);
-				return;
+		if (!strcmp(f->name, "Find") && f->nr_arguments >= 2 && f->nr_arguments <= 4) {
+			bool is_pred = (f->arguments[f->nr_arguments - 1].type.data == 95);
+			int pred_fno = 0, pred_obj = 0;
+			union vm_value val = {0};
+			if (is_pred) {
+				pred_fno = stack_pop().i;
+				pred_obj = stack_pop().i;
+			} else {
+				val = stack_pop();
 			}
-			if (f->nr_arguments == 2) {
-				union vm_value val = stack_pop();
-				int slot = stack_pop().i;
-				struct page *p = safe_get_array(slot);
-				int found = -1;
-				if (p && p->type == ARRAY_PAGE) {
-					for (int i = 0; i < p->nr_vars; i++) {
-						if (p->values[i].i == val.i) {
-							found = i;
-							break;
+			int end = -1, begin = 0;
+			if (f->nr_arguments == 4) {
+				end = stack_pop().i;
+				begin = stack_pop().i;
+			} else if (f->nr_arguments == 3) {
+				begin = stack_pop().i;
+			}
+			int slot = stack_pop().i;
+			struct page *p = safe_get_array(slot);
+			int found = -1;
+			if (p && p->type == ARRAY_PAGE) {
+				int es = (p->array.elem_slots > 1) ? p->array.elem_slots : 1;
+				int n = p->nr_vars / es;
+				if (begin < 0) begin = 0;
+				if (end < 0 || end > n) end = n;
+				if (is_pred) {
+					if (pred_fno > 0 && pred_fno < ain->nr_functions) {
+						for (int i = begin; i < end; i++) {
+							int idx = i * es;
+							if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT || es == 2) && p->values[idx].i > 0)
+								heap_ref(p->values[idx].i);
+							stack_push(p->values[idx]);
+							if (es == 2) stack_push(p->values[idx + 1]);
+							vm_call(pred_fno, pred_obj);
+							if (stack_pop().i) { found = i; break; }
 						}
 					}
+				} else {
+					for (int i = begin; i < end; i++) {
+						int idx = i * es;
+						if (p->a_type == AIN_ARRAY_STRING) {
+							struct string *a = p->values[idx].i >= 0 ? heap_get_string(p->values[idx].i) : NULL;
+							struct string *b = val.i >= 0 ? heap_get_string(val.i) : NULL;
+							if (a && b && !strcmp(a->text, b->text)) { found = i; break; }
+						} else if (p->values[idx].i == val.i) {
+							found = i; break;
+						}
+					}
+					if (p->a_type == AIN_ARRAY_STRING && val.i >= 0) heap_unref(val.i);
 				}
-				stack_push(found);
-				return;
 			}
+			stack_push(found);
+			return;
 		}
 		if (!strcmp(f->name, "Erase") && f->nr_arguments == 2) {
 			if (f->arguments[1].type.data == 95) {

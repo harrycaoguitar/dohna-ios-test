@@ -1619,13 +1619,18 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case S_ASSIGN: { // A = B
 		if (AIN_VERSION_GTE(ain, 11, 0)) {
 			int rval = stack_pop().i;
-			union vm_value *lvar = stack_pop_var();
-			if (lvar->i > 0 && heap_index_valid(lvar->i) && heap[lvar->i].type == VM_STRING) {
-				heap_string_assign(lvar->i, heap_get_string(rval));
-			} else {
-				int dst = heap_alloc_slot(VM_STRING);
-				heap[dst].s = string_dup(heap_get_string(rval));
-				lvar->i = dst;
+			int32_t page_index = stack_pop().i;
+			int32_t heap_index = stack_pop().i;
+			if (heap_index_valid(heap_index) && heap[heap_index].page &&
+			    page_index >= 0 && page_index < heap[heap_index].page->nr_vars) {
+				union vm_value *lvar = &heap[heap_index].page->values[page_index];
+				if (lvar->i > 0 && heap_index_valid(lvar->i) && heap[lvar->i].type == VM_STRING) {
+					heap_string_assign(lvar->i, heap_get_string(rval));
+				} else {
+					int dst = heap_alloc_slot(VM_STRING);
+					heap[dst].s = string_dup(heap_get_string(rval));
+					lvar->i = dst;
+				}
 			}
 			stack_push(rval);
 		} else {

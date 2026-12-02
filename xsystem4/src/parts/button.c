@@ -275,3 +275,60 @@ void PE_SetButtonText(int parts_no, struct string *text)
 	b->style.text = string_dup(text);
 	parts_button_rebuild(parts);
 }
+
+struct string *PE_GetButtonText(int parts_no)
+{
+	struct parts_button *b = parts_get_button(parts_get(parts_no));
+	return string_ref(b->style.text);
+}
+
+bool PE_IsButtonEnable(int parts_no)
+{
+	return parts_get_button(parts_get(parts_no))->enabled;
+}
+
+void PE_SetButtonPixelDecide(int parts_no, bool enable)
+{
+	parts_get(parts_no)->pixel_decide = enable;
+}
+
+bool PE_IsButtonPixelDecide(int parts_no)
+{
+	return parts_get(parts_no)->pixel_decide;
+}
+
+void PE_SetButtonCGName(int parts_no, struct string *name)
+{
+	struct parts *parts = parts_get(parts_no);
+	struct parts_button *b = parts_get_button(parts);
+	if (!name) name = &EMPTY_STRING;
+	if (!strcmp(b->style.cg_name->text, name->text))
+		return;
+	free_string(b->style.cg_name);
+	b->style.cg_name = string_dup(name);
+	parts_button_rebuild(parts);
+}
+
+struct string *PE_GetButtonCGName(int parts_no)
+{
+	struct parts_button *b = parts_get_button(parts_get(parts_no));
+	return string_ref(b->style.cg_name);
+}
+
+void PE_SetButtonFlatName(int parts_no, struct string *name)
+{
+	struct parts *parts = parts_get(parts_no);
+	struct parts_button *b = parts_get_button(parts);
+	if (!name) name = &EMPTY_STRING;
+	if (!strcmp(b->style.flat_name->text, name->text))
+		return;
+	free_string(b->style.flat_name);
+	b->style.flat_name = string_dup(name);
+	parts_button_rebuild(parts);
+}
+
+struct string *PE_GetButtonFlatName(int parts_no)
+{
+	struct parts_button *b = parts_get_button(parts_get(parts_no));
+	return string_ref(b->style.flat_name);
+}
