@@ -92,6 +92,23 @@ jobs:
             -DOGG_LIBRARY="$PREFIX/lib/libogg.a"
           cmake --build build-vorbis --target install -j$(sysctl -n hw.ncpu)
 
+          git clone --depth 1 --branch 1.4.3 https://github.com/xiph/flac.git
+          cmake -S flac -B build-flac "${COMMON_CMAKE_ARGS[@]}" \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH="$PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DBUILD_CXXLIBS=OFF -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF \
+            -DBUILD_TESTING=OFF -DBUILD_DOCS=OFF -DINSTALL_MANPAGES=OFF -DWITH_OGG=ON
+          cmake --build build-flac --target install -j$(sysctl -n hw.ncpu)
+
+          git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git
+          cmake -S opus -B build-opus "${COMMON_CMAKE_ARGS[@]}" \
+            -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF \
+            -DOPUS_INSTALL_PKG_CONFIG_MODULE=ON -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=ON
+          cmake --build build-opus --target install -j$(sysctl -n hw.ncpu)
+
           git clone --depth 1 --branch 1.2.2 https://github.com/libsndfile/libsndfile.git
           cmake -S libsndfile -B build-sndfile "${COMMON_CMAKE_ARGS[@]}" \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
