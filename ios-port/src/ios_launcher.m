@@ -52,6 +52,14 @@ int SDL_main(int argc, char *argv[]) {
     @autoreleasepool {
         redirectLogsToDocuments();
 
+        // 将存档根目录指向 Documents/，方便在 iPad「文件」App 中直接管理 多娜多娜/SaveData
+        NSArray<NSString *> *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        if (docPaths.firstObject) {
+            setenv("XSYSTEM4_HOME", docPaths.firstObject.UTF8String, 1);
+            NSString *saveDir = [[docPaths.firstObject stringByAppendingPathComponent:@"多娜多娜"] stringByAppendingPathComponent:@"SaveData"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:saveDir withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+
         // iPad 触控与横屏优化参数
         SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
         SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
