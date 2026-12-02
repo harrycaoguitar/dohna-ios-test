@@ -84,6 +84,11 @@ int32_t heap_alloc_slot(enum vm_pointer_type type)
 	}
 
 	int32_t slot = heap_free_stack[heap_free_ptr++];
+	while (unlikely(heap[slot].ref != 0)) {
+		if (heap_free_ptr >= heap_size)
+			heap_grow(heap_size+HEAP_ALLOC_STEP);
+		slot = heap_free_stack[heap_free_ptr++];
+	}
 	heap[slot].ref = 1;
 	heap[slot].seq = heap_next_seq++;
 	heap[slot].type = type;
@@ -100,6 +105,8 @@ int32_t heap_alloc_slot(enum vm_pointer_type type)
 
 static void heap_free_slot(int32_t slot)
 {
+	if (unlikely(heap[slot].seq == 0))
+		return;
 	heap[slot].seq = 0;
 	heap_free_stack[--heap_free_ptr] = slot;
 }
@@ -194,6 +201,7 @@ void exit_unref(int slot)
 				switch (variable_type(page, i, NULL, NULL)) {
 				case AIN_STRING:
 				case AIN_STRUCT:
+				case AIN_IFACE:
 				case AIN_DELEGATE:
 				case AIN_ARRAY_TYPE:
 				case AIN_REF_TYPE:

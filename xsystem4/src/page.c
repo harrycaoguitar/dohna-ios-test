@@ -60,10 +60,16 @@ struct page *_alloc_page(int nr_vars)
 
 void free_page(struct page *page)
 {
+	if (!page)
+		return;
 	int cache_no = page->nr_vars - 1;
 	if (cache_no < 0 || cache_no >= NR_CACHES || page_cache[cache_no].cached >= CACHE_SIZE) {
 		free(page);
 		return;
+	}
+	for (unsigned i = 0; i < page_cache[cache_no].cached; i++) {
+		if (unlikely(page_cache[cache_no].pages[i] == page))
+			return;
 	}
 	page_cache[cache_no].pages[page_cache[cache_no].cached++] = page;
 }
@@ -200,7 +206,11 @@ void variable_set(struct page *page, int varno, enum ain_data_type type, union v
 void delete_page_vars(struct page *page)
 {
 	for (int i = page->nr_vars - 1; i >= 0; i--) {
-		variable_fini(page->values[i], variable_type(page, i, NULL, NULL), true);
+		enum ain_data_type dt = variable_type(page, i, NULL, NULL);
+		if (page->type == STRUCT_PAGE && (dt == AIN_IFACE || dt == AIN_IFACE_WRAP)) {
+			dt = AIN_STRUCT;
+		}
+		variable_fini(page->values[i], dt, true);
 	}
 }
 

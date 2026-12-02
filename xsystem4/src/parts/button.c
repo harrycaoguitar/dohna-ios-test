@@ -69,12 +69,31 @@ enum parts_button_resource parts_button_style_load(struct parts *parts, int stat
 	struct string *name = parts_widget_resource_name(s->cg_name, infix, suffix);
 	struct cg *cg = asset_cg_load_by_name(name->text, NULL);
 	free_string(name);
+	if (!cg && s->cg_name->size > 0) {
+		name = parts_widget_resource_name(s->cg_name, infix, parts_widget_look_suffix_gbk(look));
+		cg = asset_cg_load_by_name(name->text, NULL);
+		free_string(name);
+	}
+	if (!cg && s->cg_name->size > 0 && look == PARTS_LOOK_DISABLED) {
+		name = parts_widget_resource_name(s->cg_name, infix, parts_widget_look_suffix_gbk(PARTS_STATE_DEFAULT));
+		cg = asset_cg_load_by_name(name->text, NULL);
+		free_string(name);
+	}
 	parts_sprite_reset(&parts->sprites[state], PARTS_SPRITE_CONSTRUCTION_PROCESS);
 	if (!cg)
 		return PARTS_BUTTON_GENERATED;
 	struct parts_common *c = &parts->sprites[state].common;
 	gfx_init_texture_with_cg(&c->texture, cg);
 	parts_set_dims(parts, c, cg->metrics.w, cg->metrics.h);
+	if (cg->pixels && cg->metrics.w > 0 && cg->metrics.h > 0) {
+		size_t npix = (size_t)cg->metrics.w * (size_t)cg->metrics.h;
+		c->alpha_mask = xcalloc((npix + 7) >> 3, 1);
+		const uint8_t *px = cg->pixels;
+		for (size_t i = 0; i < npix; i++) {
+			if (px[i * 4 + 3] > 0)
+				c->alpha_mask[i >> 3] |= (uint8_t)(1u << (i & 7));
+		}
+	}
 	cg_free(cg);
 	return PARTS_BUTTON_CG;
 }

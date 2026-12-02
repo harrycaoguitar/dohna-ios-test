@@ -41,6 +41,19 @@ const char *parts_widget_look_suffix(int look)
 	return suffixes[look];
 }
 
+// GBK-encoded look suffixes for Chinese System 4.3 releases (e.g. Dohna Dohna):
+// "／普通", "／オン", "／ダウン", "／无效"
+const char *parts_widget_look_suffix_gbk(int look)
+{
+	static const char *suffixes[PARTS_NR_LOOKS] = {
+		"\xa3\xaf\xc6\xd5\xcd\xa8",
+		"\xa3\xaf\xa5\xaa\xa5\xf3",
+		"\xa3\xaf\xa5\xc0\xa5\xa6\xa5\xf3",
+		"\xa3\xaf\xce\xde\xd0\xa7",
+	};
+	return suffixes[look];
+}
+
 struct string *parts_widget_resource_name(struct string *base, const char *infix,
 		const char *suffix)
 {

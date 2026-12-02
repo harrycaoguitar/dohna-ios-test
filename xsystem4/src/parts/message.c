@@ -38,6 +38,7 @@ struct parts_message {
 	STAILQ_ENTRY(parts_message) entry;
 	int parts_no;
 	int delegate_index;
+	int unique_id;
 	int type;
 	int variables[PARTS_MSG_MAX_VARS];
 	enum parts_msg_var_type variable_types[PARTS_MSG_MAX_VARS];
@@ -55,7 +56,8 @@ void parts_msg_push(struct parts* parts, int type, const char *fmt, ...)
 
 	struct parts_message *msg = xmalloc(sizeof(*msg));
 	msg->parts_no = parts->no;
-	msg->delegate_index = parts->delegate_index;
+	msg->delegate_index = parts->event_delegate_index >= 0 ? parts->event_delegate_index : parts->delegate_index;
+	msg->unique_id = parts->unique_id;
 	msg->type = type;
 	msg->nr_variables = 0;
 
@@ -102,8 +104,15 @@ void PE_PopMessage(void)
 int PE_GetMessageType(void)
 {
 	struct parts_message *msg = STAILQ_FIRST(&msg_queue);
-	if (msg)
-		return msg->type;
+	if (msg) {
+		int t = msg->type;
+		if (AIN_VERSION_GTE(ain, 14, 0)) {
+			// System 4.3 0-based enum (5=MouseDoubleClick, 6=MouseOnCursor)
+			if (t == PARTS_MSG_MOUSE_ON) t = 6;
+			else t = t - 1;
+		}
+		return t;
+	}
 	return AIN_VERSION_GTE(ain, 14, 0) ? -1 : 0;
 }
 
@@ -117,6 +126,12 @@ int PE_GetMessageDelegateIndex(void)
 {
 	struct parts_message *msg = STAILQ_FIRST(&msg_queue);
 	return msg ? msg->delegate_index : -1;
+}
+
+int PE_GetMessageUniqueID(void)
+{
+	struct parts_message *msg = STAILQ_FIRST(&msg_queue);
+	return msg ? msg->unique_id : -1;
 }
 
 int PE_GetMessageVariableCount(void)

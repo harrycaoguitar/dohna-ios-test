@@ -65,6 +65,7 @@ static void parts_init(struct parts *parts)
 	parts->local = PARTS_PARAMS_INITIALIZER(1);
 	parts->global = PARTS_PARAMS_INITIALIZER(1);
 	parts->delegate_index = -1;
+	parts->event_delegate_index = -1;
 	parts->want_save = true;
 	parts->on_cursor_sound = -1;
 	parts->on_click_sound = -1;
@@ -175,6 +176,8 @@ bool parts_exists(int parts_no)
 
 static void parts_sprite_free(struct parts_sprite *sprite)
 {
+	free(sprite->common.alpha_mask);
+	sprite->common.alpha_mask = NULL;
 	switch (sprite->type) {
 	case PARTS_SPRITE_NONE:
 	case PARTS_SPRITE_RECT_DETECTION:
@@ -1037,6 +1040,8 @@ bool PE_Init(void)
 	parts_render_init();
 	parts_debug_init();
 	ctrl_stack_init();
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		parts_began_click = true;
 	parts_engine_initialized = true;
 	return true;
 }
@@ -1174,10 +1179,30 @@ void PE_SetDelegateIndex(int parts_no, int delegate_index)
 	parts_get(parts_no)->delegate_index = delegate_index;
 }
 
+void PE_SetEventID(int parts_no, int delegate_index, int unique_id)
+{
+	struct parts *p = parts_get(parts_no);
+	p->event_delegate_index = delegate_index;
+	p->unique_id = unique_id;
+}
+
+void PE_SetEnableInputProcess(int parts_no, bool enable)
+{
+	parts_get(parts_no)->disable_input_process = !enable;
+}
+
+bool PE_IsEnableInputProcess(int parts_no)
+{
+	struct parts *p = parts_try_get(parts_no);
+	return p ? !p->disable_input_process : false;
+}
+
 int PE_GetDelegateIndex(int parts_no)
 {
 	struct parts *parts = parts_try_get(parts_no);
-	return parts ? parts->delegate_index : -1;
+	if (!parts)
+		return -1;
+	return parts->event_delegate_index >= 0 ? parts->event_delegate_index : parts->delegate_index;
 }
 
 bool PE_SetPartsCG(int parts_no, struct string *cg_name, int sprite_deform, int state)
@@ -2033,6 +2058,34 @@ void PE_SetComponentType(int parts_no, int type, int state)
 	case PARTS_TYPE_RADIOBOX:
 		parts_set_type(parts, type);
 		return;
+	default:
+		break;
+	}
+	if (AIN_VERSION_GTE(ain, 14, 0)) {
+		switch (type) {
+		case 10: parts->raw_component_type = 10; pt = PARTS_SPRITE_CG; break;
+		case 14: parts->raw_component_type = 14; pt = PARTS_SPRITE_CONSTRUCTION_PROCESS; break;
+		case 19: pt = PARTS_SPRITE_CG; break;
+		case 20: pt = PARTS_SPRITE_ANIMATION; break;
+		case 21: pt = PARTS_SPRITE_TEXT; break;
+		case 22: pt = PARTS_SPRITE_HGAUGE; break;
+		case 23: pt = PARTS_SPRITE_VGAUGE; break;
+		case 24: pt = PARTS_SPRITE_NUMERAL; break;
+		case 25: pt = PARTS_SPRITE_RECT_DETECTION; break;
+		case 26: pt = PARTS_SPRITE_CONSTRUCTION_PROCESS; break;
+		case 27: parts->raw_component_type = 27; pt = PARTS_SPRITE_CG; break;
+		case 28: pt = PARTS_SPRITE_FLAT; break;
+		case 29: pt = PARTS_SPRITE_3DLAYER; break;
+		case 30: pt = PARTS_SPRITE_MOVIE; break;
+		default:
+			parts->raw_component_type = type;
+			pt = PARTS_SPRITE_CG;
+			break;
+		}
+		parts_get_sprite(parts, state, pt);
+		return;
+	}
+	switch (type) {
 	case 11: pt = PARTS_SPRITE_CG; break;
 	case 12: pt = PARTS_SPRITE_ANIMATION; break;
 	case 13: pt = PARTS_SPRITE_TEXT; break;
@@ -2045,8 +2098,6 @@ void PE_SetComponentType(int parts_no, int type, int state)
 	case 20: pt = PARTS_SPRITE_FLAT; break;
 	case 21: pt = PARTS_SPRITE_3DLAYER; break;
 	case 22: pt = PARTS_SPRITE_MOVIE; break;
-	case 25: parts->raw_component_type = 25; pt = PARTS_SPRITE_RECT_DETECTION; break;
-	case 26: parts->raw_component_type = 26; pt = PARTS_SPRITE_CONSTRUCTION_PROCESS; break;
 	default:
 		WARNING("unknown component type %d", type);
 		parts->raw_component_type = type;
@@ -2068,6 +2119,24 @@ int PE_GetComponentType(int parts_no, int state)
 		return parts->raw_component_type;
 	if (parts->type != PARTS_TYPE_SPRITE)
 		return parts->type;
+	if (AIN_VERSION_GTE(ain, 14, 0)) {
+		switch (parts->sprites[state].type) {
+		case PARTS_SPRITE_NONE:
+		case PARTS_SPRITE_CG: return 19;
+		case PARTS_SPRITE_ANIMATION: return 20;
+		case PARTS_SPRITE_TEXT: return 21;
+		case PARTS_SPRITE_HGAUGE: return 22;
+		case PARTS_SPRITE_VGAUGE: return 23;
+		case PARTS_SPRITE_NUMERAL: return 24;
+		case PARTS_SPRITE_RECT_DETECTION: return 25;
+		case PARTS_SPRITE_CONSTRUCTION_PROCESS: return 26;
+		case PARTS_SPRITE_FLAT: return 28;
+		case PARTS_SPRITE_3DLAYER: return 29;
+		case PARTS_SPRITE_MOVIE: return 30;
+		case PARTS_SPRITE_FLASH: break;
+		}
+		return 19;
+	}
 	switch (parts->sprites[state].type) {
 	case PARTS_SPRITE_NONE:  // defaluts to CG
 	case PARTS_SPRITE_CG:

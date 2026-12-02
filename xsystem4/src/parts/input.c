@@ -15,7 +15,9 @@
  */
 
 #include "system4.h"
+#include "system4/ain.h"
 #include "system4/string.h"
+#include "vm.h"
 
 #include "asset_manager.h"
 #include "audio.h"
@@ -47,12 +49,23 @@ static struct parts *drop_target = NULL;
 
 static bool parts_hittest(struct parts *parts, int state, Point pos)
 {
-	Rectangle hitbox = parts->sprites[state].common.hitbox;
+	struct parts_common *c = &parts->sprites[state].common;
+	Rectangle hitbox = c->hitbox;
 	if (parts->parent) {
 		hitbox.x += parts->parent->global.pos.x;
 		hitbox.y += parts->parent->global.pos.y;
 	}
-	return SDL_PointInRect(&pos, &hitbox);
+	if (!SDL_PointInRect(&pos, &hitbox))
+		return false;
+	if (parts->pixel_decide && c->alpha_mask && c->w > 0 && c->h > 0) {
+		int px = pos.x - hitbox.x;
+		int py = pos.y - hitbox.y;
+		if (px < 0 || py < 0 || px >= c->w || py >= c->h)
+			return false;
+		size_t idx = (size_t)py * (size_t)c->w + (size_t)px;
+		return (c->alpha_mask[idx >> 3] & (1u << (idx & 7))) != 0;
+	}
+	return true;
 }
 
 static void drag_state_reset(void)
@@ -81,7 +94,9 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		int passed_time, bool *hover_consumed, bool *click_consumed)
 {
 	// Always use DEFAULT state hitbox regardless of the current display state.
-	bool is_hovered = parts_is_visible(parts)
+	bool is_hovered = !parts->disable_input_process
+		&& parts_is_visible(parts)
+		&& (parts->global.alpha > 0 || parts->clickable || parts_is_button(parts))
 		&& parts_hittest(parts, PARTS_STATE_DEFAULT, cur_pos)
 		&& !*hover_consumed;
 
@@ -174,9 +189,12 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		if (!parts_is_button(parts))
 			clicked_parts = parts->no;
 
-		if (parts->type != PARTS_TYPE_BUTTON || parts->widget.button->enabled)
+		if (parts->type != PARTS_TYPE_BUTTON || parts->widget.button->enabled) {
 			parts_msg_push(parts, PARTS_MSG_MOUSE_CLICK,
 					"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
+			if (parts->type == PARTS_TYPE_BUTTON && AIN_VERSION_GTE(ain, 14, 0))
+				parts_msg_push(parts, 26, "i", 0);
+		}
 		parts_msg_push(parts, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
 	}
 	// A checkbox toggles on left-button release while hovered.
@@ -372,6 +390,19 @@ void PE_EndInput(void)
 	}
 	clicked_parts = 0;
 	drag_state_reset();
+}
+
+void PE_SetEnableInput(bool enable)
+{
+	if (enable)
+		PE_BeginInput();
+	else
+		PE_EndInput();
+}
+
+bool PE_IsEnableInput(void)
+{
+	return parts_began_click;
 }
 
 void PE_SetDrag(int parts_no, bool enable)

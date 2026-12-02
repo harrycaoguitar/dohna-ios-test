@@ -123,6 +123,7 @@ struct parts_common {
 	Point origin_offset;
 	Rectangle hitbox;
 	Rectangle surface_area;
+	uint8_t *alpha_mask;
 };
 
 struct parts_cg {
@@ -502,10 +503,14 @@ struct parts {
 	int dirty;
 	int no;
 	int delegate_index;
+	int event_delegate_index;
+	int unique_id;
+	bool disable_input_process;
 	int sprite_deform;
 	int raw_component_type;
 	bool clickable;
 	bool pass_cursor;
+	bool pixel_decide;
 	bool lock_input_state;
 	bool want_save;
 	bool draggable;
@@ -608,6 +613,7 @@ struct string *parts_text_get(struct parts_text *t);
 // widget.c
 void parts_utf2sjis_array(const char **strs, int n);
 const char *parts_widget_look_suffix(int look);
+const char *parts_widget_look_suffix_gbk(int look);
 struct string *parts_widget_resource_name(struct string *base, const char *infix,
 		const char *suffix);
 void parts_widget_free(struct parts *parts);

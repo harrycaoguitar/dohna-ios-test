@@ -256,6 +256,25 @@ static void read_user_config(void)
 	path = gamedir_path(".xsys4rc");
 	read_user_config_file(path, config.game_dir);
 	free(path);
+
+	// Auto-detect GBK Chinese translations (e.g. Dohna Dohna) when encoding wasn't explicitly set
+	if (!use_gbk && config.game_name) {
+		const unsigned char *s = (const unsigned char *)config.game_name;
+		int gbk_pairs = 0;
+		for (size_t i = 0; s[i] && s[i + 1]; ) {
+			if (s[i] >= 0xA1 && s[i] <= 0xDF && s[i + 1] >= 0xA1 && s[i + 1] <= 0xFE) {
+				gbk_pairs++;
+				i += 2;
+			} else if ((s[i] >= 0x81 && s[i] <= 0x9F) || (s[i] >= 0xE0 && s[i] <= 0xFC)) {
+				i += 2;
+			} else {
+				i++;
+			}
+		}
+		if (gbk_pairs >= 2) {
+			use_gbk = true;
+		}
+	}
 }
 
 static char *get_xsystem4_home(void)

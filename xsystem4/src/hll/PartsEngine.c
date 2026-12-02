@@ -454,6 +454,225 @@ static float PartsEngine_GetComponentMagY(int parts_no)
 
 static void PartsEngine_PreLink(void);
 
+static struct string *PartsEngine_Parts_GetPartsCGName(int parts_no, int state)
+{
+	struct string *name = NULL;
+	PE_GetPartsCGName(parts_no, &name, state);
+	return name ? name : string_ref(&EMPTY_STRING);
+}
+
+// System 4.3 MessageWindow support (backed by a child PARTS_SPRITE_TEXT part)
+#define MAX_MSG_WINDOWS 16
+struct pe_msgwin {
+	int parts_no;
+	int text_no;
+	int area_x, area_y, area_w, area_h;
+	int font_face, font_size;
+	int fr, fg, fb;
+	float bold_weight;
+	int er, eg, eb;
+	float edge_weight;
+	int char_space, line_space;
+	int speed;
+	bool wrapping;
+	bool fixed;
+	struct string *text;
+	struct string *cg_name;
+};
+static struct pe_msgwin pe_msgwins[MAX_MSG_WINDOWS];
+static int pe_msgwin_count = 0;
+
+static struct pe_msgwin *pe_get_msgwin(int parts_no, bool create)
+{
+	for (int i = 0; i < pe_msgwin_count; i++) {
+		if (pe_msgwins[i].parts_no == parts_no)
+			return &pe_msgwins[i];
+	}
+	if (!create || pe_msgwin_count >= MAX_MSG_WINDOWS)
+		return NULL;
+	struct pe_msgwin *mw = &pe_msgwins[pe_msgwin_count++];
+	memset(mw, 0, sizeof(*mw));
+	mw->parts_no = parts_no;
+	mw->text_no = -1;
+	mw->area_x = 180;
+	mw->area_y = 540;
+	mw->area_w = 920;
+	mw->area_h = 160;
+	mw->font_face = 0;
+	mw->font_size = 28;
+	mw->fr = 255; mw->fg = 255; mw->fb = 255;
+	mw->edge_weight = 1.5f;
+	mw->line_space = 8;
+	mw->wrapping = true;
+	mw->fixed = true;
+	mw->text = string_ref(&EMPTY_STRING);
+	mw->cg_name = string_ref(&EMPTY_STRING);
+	return mw;
+}
+
+static void pe_msgwin_ensure_text_part(struct pe_msgwin *mw)
+{
+	if (mw->text_no <= 0 || !PE_IsExist(mw->text_no)) {
+		mw->text_no = PE_GetFreeNumber();
+		PE_SetComponentType(mw->text_no, 21, 1);
+		PE_SetPartsOriginPosMode(mw->text_no, 1);
+		PE_SetShow(mw->text_no, true);
+		PE_SetPassCursor(mw->text_no, true);
+	}
+	int parent = PE_GetParentPartsNumber(mw->parts_no);
+	if (parent > 0) {
+		PE_SetParentPartsNumber(mw->text_no, parent);
+		PE_SetPos(mw->text_no, mw->area_x, mw->area_y);
+	} else {
+		PE_SetParentPartsNumber(mw->text_no, 0);
+		PE_SetPos(mw->text_no, mw->area_x, mw->area_y);
+	}
+	PE_SetZ(mw->text_no, PE_GetPartsZ(mw->parts_no) + 2);
+}
+
+void PartsEngine_SetMessageWindowActive(int no, bool active)
+{
+	(void)no; (void)active;
+}
+
+void PartsEngine_SetMessageWindowCGName(int no, struct string *name)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (mw && name) {
+		free_string(mw->cg_name);
+		mw->cg_name = string_ref(name);
+	}
+	if (name && name->size > 0)
+		PE_SetPartsCG(no, name, 0, 1);
+}
+
+static struct string *PartsEngine_GetMessageWindowCGName(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	return (mw && mw->cg_name) ? string_ref(mw->cg_name) : string_ref(&EMPTY_STRING);
+}
+
+void PartsEngine_SetMessageWindowTextArea(int no, int x, int y, int w, int h)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (!mw) return;
+	mw->area_x = x; mw->area_y = y; mw->area_w = w; mw->area_h = h;
+	if (mw->text_no > 0 && PE_IsExist(mw->text_no)) {
+		PE_SetPos(mw->text_no, x, y);
+		if (w > 0 && h > 0)
+			PE_SetPartsTextSurfaceArea(mw->text_no, 0, 0, w, h, 1);
+	}
+}
+
+static void PartsEngine_GetMessageWindowTextArea(int no, int *x, int *y, int *w, int *h)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	if (!mw) return;
+	if (x) *x = mw->area_x;
+	if (y) *y = mw->area_y;
+	if (w) *w = mw->area_w;
+	if (h) *h = mw->area_h;
+}
+
+void PartsEngine_SetMessageWindowTextFont(int no, int type, int size, int r, int g, int b,
+		float bold, int er, int eg, int eb, float edge)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (!mw) return;
+	mw->font_face = type;
+	mw->font_size = size > 0 ? size : 28;
+	mw->fr = r; mw->fg = g; mw->fb = b;
+	mw->bold_weight = bold;
+	mw->er = er; mw->eg = eg; mw->eb = eb;
+	mw->edge_weight = edge;
+}
+
+static void PartsEngine_GetMessageWindowTextFont(int no, int *type, int *size, int *r, int *g, int *b,
+		float *bold, int *er, int *eg, int *eb, float *edge)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	if (!mw) return;
+	if (type) *type = mw->font_face;
+	if (size) *size = mw->font_size;
+	if (r) *r = mw->fr;
+	if (g) *g = mw->fg;
+	if (b) *b = mw->fb;
+	if (bold) *bold = mw->bold_weight;
+	if (er) *er = mw->er;
+	if (eg) *eg = mw->eg;
+	if (eb) *eb = mw->eb;
+	if (edge) *edge = mw->edge_weight;
+}
+
+void PartsEngine_SetMessageWindowTextSpace(int no, int char_space, int line_space)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (!mw) return;
+	mw->char_space = char_space;
+	mw->line_space = line_space;
+}
+
+static void PartsEngine_SetMessageWindowText(int no, struct string *text, int msg_num,
+		struct string *func_name, int ver, int step)
+{
+	(void)msg_num; (void)func_name; (void)ver; (void)step;
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (!mw) return;
+	free_string(mw->text);
+	mw->text = text ? string_ref(text) : string_ref(&EMPTY_STRING);
+	pe_msgwin_ensure_text_part(mw);
+	PE_SetFont(mw->text_no, mw->font_face, mw->font_size, mw->fr, mw->fg, mw->fb,
+		mw->bold_weight, mw->er, mw->eg, mw->eb, mw->edge_weight, 1);
+	PE_SetTextCharSpace(mw->text_no, mw->char_space, 1);
+	PE_SetTextLineSpace(mw->text_no, mw->line_space, 1);
+	if (mw->area_w > 0 && mw->area_h > 0)
+		PE_SetPartsTextSurfaceArea(mw->text_no, 0, 0, mw->area_w, mw->area_h, 1);
+	PE_SetText(mw->text_no, mw->text, 1);
+	mw->fixed = true;
+}
+
+static struct string *PartsEngine_GetMessageWindowText(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	return (mw && mw->text) ? string_ref(mw->text) : string_ref(&EMPTY_STRING);
+}
+
+static void PartsEngine_FixMessageWindowText(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (mw) mw->fixed = true;
+}
+
+static bool PartsEngine_IsFixedMessageWindowText(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	return mw ? mw->fixed : true;
+}
+
+static void PartsEngine_SetMessageWindowTextSpeed(int no, int speed)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (mw) mw->speed = speed;
+}
+
+static int PartsEngine_GetMessageWindowTextSpeed(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	return mw ? mw->speed : 0;
+}
+
+static void PartsEngine_SetEnableMessageWindowTextWrapping(int no, bool enable)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (mw) mw->wrapping = enable;
+}
+
+static bool PartsEngine_IsEnableMessageWindowTextWrapping(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	return mw ? mw->wrapping : true;
+}
+
 HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(_PreLink, PartsEngine_PreLink),
 	    // for versions without PartsEngine.Init
@@ -604,6 +823,12 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(UpdateMotionTime, PE_UpdateMotionTime),
 	    HLL_EXPORT(BeginInput, PE_BeginInput),
 	    HLL_EXPORT(EndInput, PE_EndInput),
+	    HLL_EXPORT(SetEnableInput, PE_SetEnableInput),
+	    HLL_EXPORT(IsEnableInput, PE_IsEnableInput),
+	    HLL_EXPORT(SetEnableInputProcess, PE_SetEnableInputProcess),
+	    HLL_EXPORT(IsEnableInputProcess, PE_IsEnableInputProcess),
+	    HLL_EXPORT(SetEventID, PE_SetEventID),
+	    HLL_EXPORT(GetMessageUniqueID, PE_GetMessageUniqueID),
 	    HLL_EXPORT(GetClickPartsNumber, PE_GetClickPartsNumber),
 	    HLL_TODO_EXPORT(GetFocusPartsNumber, PartsEngine_GetFocusPartsNumber),
 	    HLL_TODO_EXPORT(SetFocusPartsNumber, PartsEngine_SetFocusPartsNumber),
@@ -697,6 +922,22 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(IsComponentShow, PE_GetPartsShow),
 	    HLL_EXPORT(SetComponentMessageWindowShowLink, PE_SetPartsMessageWindowShowLink),
 	    HLL_EXPORT(IsComponentMessageWindowShowLink, PE_GetPartsMessageWindowShowLink),
+	    HLL_EXPORT(SetMessageWindowActive, PartsEngine_SetMessageWindowActive),
+	    HLL_EXPORT(SetMessageWindowCGName, PartsEngine_SetMessageWindowCGName),
+	    HLL_EXPORT(GetMessageWindowCGName, PartsEngine_GetMessageWindowCGName),
+	    HLL_EXPORT(SetMessageWindowTextArea, PartsEngine_SetMessageWindowTextArea),
+	    HLL_EXPORT(GetMessageWindowTextArea, PartsEngine_GetMessageWindowTextArea),
+	    HLL_EXPORT(SetMessageWindowTextFont, PartsEngine_SetMessageWindowTextFont),
+	    HLL_EXPORT(GetMessageWindowTextFont, PartsEngine_GetMessageWindowTextFont),
+	    HLL_EXPORT(SetMessageWindowTextSpace, PartsEngine_SetMessageWindowTextSpace),
+	    HLL_EXPORT(SetMessageWindowText, PartsEngine_SetMessageWindowText),
+	    HLL_EXPORT(GetMessageWindowText, PartsEngine_GetMessageWindowText),
+	    HLL_EXPORT(FixMessageWindowText, PartsEngine_FixMessageWindowText),
+	    HLL_EXPORT(IsFixedMessageWindowText, PartsEngine_IsFixedMessageWindowText),
+	    HLL_EXPORT(SetMessageWindowTextSpeed, PartsEngine_SetMessageWindowTextSpeed),
+	    HLL_EXPORT(GetMessageWindowTextSpeed, PartsEngine_GetMessageWindowTextSpeed),
+	    HLL_EXPORT(SetEnableMessageWindowTextWrapping, PartsEngine_SetEnableMessageWindowTextWrapping),
+	    HLL_EXPORT(IsEnableMessageWindowTextWrapping, PartsEngine_IsEnableMessageWindowTextWrapping),
 	    HLL_EXPORT(SetComponentAlpha, PE_SetAlpha),
 	    HLL_EXPORT(GetComponentAlpha, PE_GetPartsAlpha),
 	    HLL_EXPORT(SetComponentAddColor, PE_SetAddColor),
@@ -899,7 +1140,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(SetLayoutBoxAlign, PE_SetLayoutBoxAlign),
 	    HLL_EXPORT(GetLayoutBoxAlign, PE_GetLayoutBoxAlign),
 	    HLL_EXPORT(Parts_SetPartsCG, PE_SetPartsCG),
-	    HLL_EXPORT(Parts_GetPartsCGName, PE_GetPartsCGName),
+	    HLL_EXPORT(Parts_GetPartsCGName, PartsEngine_Parts_GetPartsCGName),
 	    HLL_EXPORT(Parts_SetPartsCGSurfaceArea, PE_SetPartsCGSurfaceArea),
 	    HLL_EXPORT(Parts_SetLoopCG, PE_SetLoopCG),
 	    HLL_EXPORT(Parts_SetLoopCGSurfaceArea, PE_SetLoopCGSurfaceArea),

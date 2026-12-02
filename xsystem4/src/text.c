@@ -65,6 +65,26 @@ static struct font *load_font(enum font_face type)
 			return font;
 		WARNING("Failed to load font '%s'; using the default font", config.font_paths[type]);
 	}
+	// When running a GBK Chinese game, prefer a CJK/Chinese system font
+	if (use_gbk) {
+		static const char *gbk_font_paths[] = {
+#ifdef __APPLE__
+			"/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+			"/System/Library/Fonts/Core/PingFang.ttc",
+			"/System/Library/Fonts/STHeiti Medium.ttc",
+#elif defined(_WIN32)
+			"C:/Windows/Fonts/msyh.ttc",
+			"C:/Windows/Fonts/simhei.ttf",
+			"C:/Windows/Fonts/simsun.ttc",
+#endif
+			"fonts/NotoSansCJK-Regular.ttc",
+			NULL
+		};
+		for (int i = 0; gbk_font_paths[i]; i++) {
+			if ((font = ft_font_load(gbk_font_paths[i])))
+				return font;
+		}
+	}
 	// installed default font
 	if ((font = ft_font_load(default_font_paths[type])))
 		return font;
