@@ -863,6 +863,18 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 			PE_SetPartsRectangleDetectionSize(no, w, h, state);
 		return;
 	}
+	// CGDetection sprite (ＣＧ当たり判定): 2-3 children ([0]=type(STR), plus cg_name(STR))
+	if (st_tree->nr_children == 2 || st_tree->nr_children == 3) {
+		struct string *cg_name = pactex_leaf_str(st_tree, 1);
+		if (!cg_name && st_tree->nr_children == 3)
+			cg_name = pactex_leaf_str(st_tree, 2);
+		if (cg_name) {
+			PE_SetComponentType(no, 27, state);
+			if (cg_name->size > 0)
+				PE_SetPartsCG(no, cg_name, 0, state);
+			return;
+		}
+	}
 	// CG sprite: 4 children in any order — [0]=type(STR), plus cg_name(STR), deform(INT), surface_area(LIST[4])
 	if (st_tree->nr_children == 4) {
 		struct string *cg_name = NULL;
@@ -948,6 +960,21 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 				PE_SetText(no, txt, state);
 			return;
 		}
+	}
+	// Numeral sprite (数字部件): 8-20 children without style subtree
+	if (st_tree->nr_children >= 8 && st_tree->nr_children <= 20) {
+		struct string *cg_name = NULL;
+		for (uint32_t k = 1; k < st_tree->nr_children; k++) {
+			if (st_tree->children[k].is_leaf && st_tree->children[k].leaf.value.type == EX_STRING &&
+			    st_tree->children[k].leaf.value.s && st_tree->children[k].leaf.value.s->size > 0) {
+				cg_name = st_tree->children[k].leaf.value.s;
+				break;
+			}
+		}
+		PE_SetComponentType(no, 24, state);
+		if (cg_name)
+			PE_SetNumeralCG(no, cg_name, state);
+		return;
 	}
 	// Flat sprite: [0]=type(str), [1]=flat_name(STR) or [2]=flat_name(STR)
 	struct string *s1 = pactex_leaf_str(st_tree, 1);
@@ -1058,7 +1085,28 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 		if (c->is_leaf) continue;
 		if (c->nr_children > 0 && c->children[0].is_leaf && c->children[0].leaf.value.type == EX_STRING) {
 			// 种类別情報
-			if (c->nr_children == 5 && !c->children[2].is_leaf && !c->children[3].is_leaf && !c->children[4].is_leaf) {
+			const char *type = c->children[0].leaf.value.s->text;
+			// GBK System 4.3 scrollbar records have a distinct layout from .pact.
+			bool vertical = !strcmp(type, "\xca\xfa\xb9\xf6\xb6\xaf\xcc\xf5"); // 竖滚动条
+			bool horizontal = !strcmp(type, "\xba\xe1\xb9\xf6\xb6\xaf\xcc\xf5"); // 横滚动条
+			if ((vertical || horizontal) && c->nr_children >= 11) {
+				struct parts_scrollbar *s = parts_get_scrollbar(p, horizontal);
+				s->length = pactex_leaf_int(c, 2, s->length);
+				s->thickness = pactex_leaf_int(c, 3, s->thickness);
+				s->leading = pactex_leaf_int(c, 4, s->leading);
+				s->trailing = pactex_leaf_int(c, 5, s->trailing);
+				s->total_size = pactex_leaf_int(c, 6, s->total_size);
+				s->view_size = pactex_leaf_int(c, 7, s->view_size);
+				s->pos = pactex_leaf_int(c, 8, s->pos);
+				s->rate = pactex_leaf_float(c, 9, s->rate);
+				s->move_size = pactex_leaf_int(c, 10, s->move_size);
+				struct string *cg = pactex_leaf_str(c, 1);
+				if (cg) {
+					free_string(s->cg_name);
+					s->cg_name = string_ref(cg);
+				}
+				parts_scrollbar_rebuild(p);
+			} else if (c->nr_children == 5 && !c->children[2].is_leaf && !c->children[3].is_leaf && !c->children[4].is_leaf) {
 				// 低等级部件 (Sprite with 3 states: Normal, Hover, Down)
 				pactex_apply_sprite_state(no, &c->children[2], 1);
 				pactex_apply_sprite_state(no, &c->children[3], 2);
@@ -1181,6 +1229,32 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 					pactex_leaf_float(c, 12, 1.5f));
 				PartsEngine_SetMessageWindowTextSpace(no,
 					pactex_leaf_int(c, 15, 0), pactex_leaf_int(c, 16, 8));
+			} else if ((c->nr_children == 2 || c->nr_children == 3) &&
+			           c->children[1].is_leaf && c->children[1].leaf.value.type == EX_STRING) {
+				// ユーザコンポーネント (UserComponent: [0]=type, [1]=component_name, [2]=optional data)
+				PE_SetComponentType(no, 17, 1);
+				if (c->children[1].leaf.value.s)
+					PE_SetUserComponentName(no, c->children[1].leaf.value.s);
+				if (c->nr_children == 3) {
+					struct ex_tree *dt = &c->children[2];
+					if (dt->is_leaf && dt->leaf.value.type == EX_STRING && dt->leaf.value.s) {
+						PE_SetUserComponentData(no, dt->name ? dt->name : &EMPTY_STRING, dt->leaf.value.s);
+					} else if (dt->is_leaf && dt->leaf.value.type == EX_LIST && dt->leaf.value.list) {
+						struct ex_list *l = dt->leaf.value.list;
+						for (uint32_t k = 0; k + 1 < l->nr_items; k += 2) {
+							struct ex_value *vk = &l->items[k].value;
+							struct ex_value *vv = &l->items[k + 1].value;
+							if (vk->type == EX_STRING && vk->s && vv->type == EX_STRING && vv->s)
+								PE_SetUserComponentData(no, vk->s, vv->s);
+						}
+					} else if (!dt->is_leaf) {
+						for (uint32_t k = 0; k < dt->nr_children; k++) {
+							struct ex_tree *kv = &dt->children[k];
+							if (kv->is_leaf && kv->leaf.value.type == EX_STRING && kv->name && kv->leaf.value.s)
+								PE_SetUserComponentData(no, kv->name, kv->leaf.value.s);
+						}
+					}
+				}
 			}
 		} else if (c->nr_children > 0 && !c->children[0].is_leaf) {
 			// 子部件

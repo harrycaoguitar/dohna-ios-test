@@ -531,6 +531,10 @@ struct parts {
 	int margin_right;
 	struct parts_motion_list motion;
 	int controller_no;
+	struct string *user_component_name;
+	struct string **uc_keys;
+	struct string **uc_vals;
+	int nr_uc_data;
 };
 
 #define PARTS_LIST_FOREACH(iter) TAILQ_FOREACH(iter, &parts_list, parts_list_entry)

@@ -80,6 +80,10 @@ struct page *alloc_page(enum page_type type, int type_index, int nr_vars)
 	page->type = type;
 	page->index = type_index;
 	page->nr_vars = nr_vars;
+	if (type == LOCAL_PAGE) {
+		page->local.struct_ptr = -1;
+		page->local.env_slot = -1;
+	}
 	return page;
 }
 
@@ -190,8 +194,7 @@ enum ain_data_type variable_type(struct page *page, int varno, int *struct_type,
 			*array_rank = page->array.rank - 1;
 		return page->array.rank > 1 ? page->a_type : array_type(page->a_type);
 	case DELEGATE_PAGE:
-		// XXX: we return void here because objects in a delegate page aren't
-		//      reference counted
+		// Delegate triples are handled separately: methods are weak, closures own their environment.
 		return AIN_VOID;
 	}
 	return AIN_VOID;
@@ -203,8 +206,38 @@ void variable_set(struct page *page, int varno, enum ain_data_type type, union v
 	page->values[varno] = val;
 }
 
+bool is_local_page_slot(int slot)
+{
+	return page_index_valid(slot) && heap[slot].page && heap[slot].page->type == LOCAL_PAGE;
+}
+
+static bool delegate_has_environment(const union vm_value *entry)
+{
+	return (uint32_t)entry[2].i == heap_get_seq(entry[0].i) && is_local_page_slot(entry[0].i);
+}
+
+static void delegate_retain_environment(const union vm_value *entry)
+{
+	if (delegate_has_environment(entry))
+		heap_ref(entry[0].i);
+}
+
+void delegate_release_environment(const union vm_value *entry, bool call_dtors)
+{
+	if (delegate_has_environment(entry)) {
+		if (call_dtors)
+			heap_unref(entry[0].i);
+		else
+			exit_unref(entry[0].i);
+	}
+}
+
 void delete_page_vars(struct page *page)
 {
+	if (page->type == DELEGATE_PAGE) {
+		delegate_clear(page);
+		return;
+	}
 	for (int i = page->nr_vars - 1; i >= 0; i--) {
 		enum ain_data_type dt = variable_type(page, i, NULL, NULL);
 		if (page->type == STRUCT_PAGE && (dt == AIN_IFACE || dt == AIN_IFACE_WRAP)) {
@@ -212,6 +245,8 @@ void delete_page_vars(struct page *page)
 		}
 		variable_fini(page->values[i], dt, true);
 	}
+	if (page->type == LOCAL_PAGE)
+		heap_unref(page->local.env_slot);
 }
 
 void delete_page(int slot)
@@ -236,6 +271,14 @@ struct page *copy_page(struct page *src)
 		return NULL;
 	struct page *dst = alloc_page(src->type, src->index, src->nr_vars);
 	dst->array = src->array;
+	if (src->type == DELEGATE_PAGE) {
+		memcpy(dst->values, src->values, sizeof(union vm_value) * src->nr_vars);
+		for (int i = 0; i < src->nr_vars; i += 3)
+			delegate_retain_environment(dst->values + i);
+		return dst;
+	}
+	if (src->type == LOCAL_PAGE)
+		heap_ref(src->local.env_slot);
 
 	if (copy_depth >= 32) {
 		memcpy(dst->values, src->values, sizeof(union vm_value) * src->nr_vars);
@@ -285,6 +328,17 @@ int alloc_struct(int no)
 			ap->array.rank = 1;
 			heap_set_page(aslot, ap);
 			heap[slot].page->values[i].i = aslot;
+		} else if (s->members[i].type.data == AIN_OPTION) {
+			heap[slot].page->values[i].i = -1;
+			int pad = 0;
+			while (i + pad + 1 < s->nr_members && s->members[i + pad + 1].type.data == AIN_VOID) {
+				pad++;
+				heap[slot].page->values[i + pad].i = -1;
+			}
+			if (pad > 0) {
+				heap[slot].page->values[i + pad].i = 1; // Option::None tag = 1
+				i += pad;
+			}
 		} else {
 			heap[slot].page->values[i] = variable_initval(s->members[i].type.data);
 		}
@@ -766,6 +820,7 @@ struct page *delegate_new_from_method(int obj, int fun)
 	page->values[0].i = obj;
 	page->values[1].i = fun;
 	page->values[2].i = heap_get_seq(obj);
+	delegate_retain_environment(page->values);
 	return page;
 }
 
@@ -797,6 +852,7 @@ struct page *delegate_append(struct page *dst, int obj, int fun)
 	dst->values[dst->nr_vars+0].i = obj;
 	dst->values[dst->nr_vars+1].i = fun;
 	dst->values[dst->nr_vars+2].i = heap_get_seq(obj);
+	delegate_retain_environment(dst->values + dst->nr_vars);
 	dst->nr_vars += 3;
 	return dst;
 }
@@ -831,12 +887,15 @@ void delegate_erase(struct page *page, int obj, int fun)
 		VM_ERROR("Not a delegate");
 	for (int i = 0; i < page->nr_vars; i += 3) {
 		if (page->values[i].i == obj && page->values[i+1].i == fun) {
+			union vm_value entry[3];
+			memcpy(entry, page->values + i, sizeof(entry));
 			for (int j = i+3; j < page->nr_vars; j += 3) {
 				page->values[j-3].i = page->values[j+0].i;
 				page->values[j-2].i = page->values[j+1].i;
 				page->values[j-1].i = page->values[j+2].i;
 			}
 			page->nr_vars -= 3;
+			delegate_release_environment(entry, true);
 			break;
 		}
 	}
@@ -879,10 +938,9 @@ struct page *delegate_clear(struct page *page)
 		return NULL;
 	if (page->type != DELEGATE_PAGE)
 		VM_ERROR("Not a delegate");
-	for (int i = 0; i < page->nr_vars; i += 3) {
-		page->values[i].i = -1;
-		page->values[i+1].i = -1;
-		page->values[i+2].i = 0;
+	while (page->nr_vars > 0) {
+		page->nr_vars -= 3;
+		delegate_release_environment(page->values + page->nr_vars, true);
 	}
 	page->index = 0;
 	page->nr_vars = 0;

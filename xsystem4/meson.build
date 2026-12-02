@@ -26,6 +26,10 @@ libm = meson.get_compiler('c').find_library('m', required: false)
 sdl2 = dependency('sdl2', static : static_libs)
 ft2 = dependency('freetype2', static : static_libs)
 ffi = dependency('libffi', static : static_libs)
+pcre2 = dependency('libpcre2-8', static : static_libs)
+if static_libs
+    add_project_arguments('-DPCRE2_STATIC', language : 'c')
+endif
 tj = dependency('libturbojpeg', static : static_libs)
 webp = dependency('libwebp', static : static_libs)
 png = dependency('libpng', static : static_libs)

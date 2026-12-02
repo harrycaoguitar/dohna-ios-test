@@ -66,6 +66,9 @@ static mat4 world_view_transform = MAT4(
 static struct shader default_shader;
 
 static GLuint window_fb = 0;
+#ifdef __IOS__
+static GLuint window_rb;
+#endif
 static GLuint main_surface_fb;
 static struct texture main_surface;
 static struct texture *view = &main_surface;
@@ -283,6 +286,11 @@ int gfx_init(void)
 	GLint default_fb = 0;
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &default_fb);
 	window_fb = (GLuint)default_fb;
+#ifdef __IOS__
+	GLint default_rb = 0;
+	glGetIntegerv(GL_RENDERBUFFER_BINDING, &default_rb);
+	window_rb = (GLuint)default_rb;
+#endif
 
 	SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
 	gl_initialize();
@@ -463,8 +471,19 @@ void gfx_swap(void)
 		.view_transform = wv_transform[0],
 		.data = view
 	};
+#ifdef __IOS__
+	// The RGBA scene texture is already composed. Do not multiply its RGB
+	// by its last layer's alpha again when presenting to the opaque view.
+	GLboolean blend = glIsEnabled(GL_BLEND);
+	glDisable(GL_BLEND);
+#endif
 	gfx_render(&job);
-
+#ifdef __IOS__
+	if (blend)
+		glEnable(GL_BLEND);
+	// UIKit's SDL backend presents the currently bound renderbuffer.
+	glBindRenderbuffer(GL_RENDERBUFFER, window_rb);
+#endif
 	SDL_GL_SwapWindow(sdl.window);
 	glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
 	glViewport(0, 0, sdl.w, sdl.h);

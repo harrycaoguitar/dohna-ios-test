@@ -20,6 +20,8 @@
 #include <string.h>
 #include <ffi.h>
 #include <SDL.h>
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
 #include <ctype.h>
 #include <stdio.h>
 #include "system4/ain.h"
@@ -367,6 +369,61 @@ static struct page *safe_get_array(int slot)
 	return (p && p->type == ARRAY_PAGE) ? p : NULL;
 }
 
+
+static bool string_regex(const struct string *subject, const struct string *pattern,
+		int result_slot, bool full, bool all)
+{
+	if (!subject || !pattern)
+		return false;
+
+	int error;
+	PCRE2_SIZE offset;
+	uint32_t options = full ? PCRE2_ANCHORED | PCRE2_ENDANCHORED : 0;
+	pcre2_code *code = pcre2_compile((PCRE2_SPTR)pattern->text, pattern->size,
+			options, &error, &offset, NULL);
+	if (!code)
+		return false;
+
+	pcre2_match_data *match = pcre2_match_data_create_from_pattern(code, NULL);
+	bool found = false;
+	struct page *out = NULL;
+	if (result_slot >= 0) {
+		out = alloc_page(ARRAY_PAGE, AIN_ARRAY_STRING, 0);
+		out->array.rank = 1;
+		out->array.struct_type = -1;
+		out->array.elem_slots = 1;
+	}
+	for (offset = 0; match && offset <= subject->size;) {
+		int count = pcre2_match(code, (PCRE2_SPTR)subject->text, subject->size,
+				offset, 0, match, NULL);
+		if (count < 0)
+			break;
+
+		found = true;
+		PCRE2_SIZE *span = pcre2_get_ovector_pointer(match);
+		if (out) {
+			int entries = all ? 1 : (int)pcre2_get_ovector_count(match);
+			for (int i = 0; i < entries; i++) {
+				PCRE2_SIZE start = span[2 * i], end = span[2 * i + 1];
+				int slot = heap_alloc_slot(VM_STRING);
+				heap[slot].s = start == PCRE2_UNSET ? string_ref(&EMPTY_STRING)
+					: make_string(subject->text + start, end - start);
+				out = array_pushback(out, (union vm_value){ .i = slot }, AIN_ARRAY_STRING, -1);
+			}
+		}
+		if (!all)
+			break;
+		offset = span[1] + (span[1] == span[0]);
+	}
+	if (out) {
+		delete_page(result_slot);
+		heap_set_page(result_slot, out);
+	}
+	pcre2_match_data_free(match);
+	pcre2_code_free(code);
+	return found;
+}
+
 void hll_call(int libno, int fno, int type_arg)
 {
 	struct ain_library *lib = &ain->libraries[libno];
@@ -597,22 +654,33 @@ void hll_call(int libno, int fno, int type_arg)
 			int slot = stack_pop().i;
 			struct page *p = slot > 0 ? heap_get_page(slot) : NULL;
 			union vm_value found = { .i = -1 };
+			int ta_kind = (type_arg & 0xFFFF);
+			int es = ((p && p->array.elem_slots == 2) || ta_kind == 3) ? 2 : 1;
+			union vm_value found_second = { .i = 0 };
 			if (p && p->type == ARRAY_PAGE && pred_fno > 0 && pred_fno < ain->nr_functions) {
-				for (int i = 0; i < p->nr_vars; i++) {
-					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
+				for (int i = 0; i + es <= p->nr_vars; i += es) {
+					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT || ta_kind == 2) &&
+					    p->values[i].i > 0 && heap_index_valid(p->values[i].i))
 						heap_ref(p->values[i].i);
 					stack_push(p->values[i]);
+					if (es == 2)
+						stack_push(p->values[i + 1]);
 					vm_call(pred_fno, pred_obj);
 					int matched = stack_pop().i;
 					if (matched) {
 						found = p->values[i];
-						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && found.i > 0)
+						if (es == 2)
+							found_second = p->values[i + 1];
+						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT || ta_kind == 2) &&
+						    found.i > 0 && heap_index_valid(found.i))
 							heap_ref(found.i);
 						break;
 					}
 				}
 			}
 			stack_push(found);
+			if (es == 2)
+				stack_push(found_second);
 			return;
 		}
 		if (!strcmp(f->name, "Last") && f->nr_arguments == 2) {
@@ -756,10 +824,13 @@ void hll_call(int libno, int fno, int type_arg)
 				struct page *p = safe_get_array(slot);
 				int found = 0;
 				if (p && pred_fno > 0 && pred_fno < ain->nr_functions) {
-					for (int i = 0; i < p->nr_vars; i++) {
+					int es = (p->array.elem_slots == 2 || (type_arg & 0xFFFF) == 3) ? 2 : 1;
+					for (int i = 0; i + es <= p->nr_vars; i += es) {
 						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
 							heap_ref(p->values[i].i);
 						stack_push(p->values[i]);
+						if (es == 2)
+							stack_push(p->values[i + 1]);
 						vm_call(pred_fno, pred_obj);
 						if (stack_pop().i) { found = 1; break; }
 					}
@@ -998,7 +1069,9 @@ void hll_call(int libno, int fno, int type_arg)
 				if (old && old->type != ARRAY_PAGE) old = NULL;
 				enum ain_data_type dt = old ? old->a_type : AIN_ARRAY_INT;
 				int st = old ? old->array.struct_type : -1;
-				if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || es == 2) && val0.i > 0)
+				int ta_kind = (type_arg & 0xFFFF);
+				if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || ta_kind == 2 || es == 2) &&
+				    val0.i > 0 && heap_index_valid(val0.i))
 					heap_ref(val0.i);
 				struct page *np = array_pushback(old, val0, dt, st);
 				if (es == 2) {
@@ -1225,7 +1298,9 @@ void hll_call(int libno, int fno, int type_arg)
 				if (old && old->type != ARRAY_PAGE) old = NULL;
 				enum ain_data_type dt = old ? old->a_type : AIN_ARRAY_INT;
 				int st = old ? old->array.struct_type : -1;
-				if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || es == 2) && val0.i > 0)
+				int ta_kind = (type_arg & 0xFFFF);
+				if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || ta_kind == 2 || es == 2) &&
+				    val0.i > 0 && heap_index_valid(val0.i))
 					heap_ref(val0.i);
 				int pos = idx * es;
 				struct page *np;
@@ -1656,6 +1731,22 @@ void hll_call(int libno, int fno, int type_arg)
 			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
 			int ok = (s && k && s->size >= k->size && memcmp(s->text, k->text, k->size) == 0) ? 1 : 0;
 			if (kslot >= 0) heap_unref(kslot);
+			stack_push(ok);
+			return;
+		}
+		if ((!strcmp(f->name, "Search") || !strcmp(f->name, "Match") ||
+		     !strcmp(f->name, "SearchAll")) && (f->nr_arguments == 2 || f->nr_arguments == 3)) {
+			int rslot = stack_pop().i;
+			int out = f->nr_arguments == 3 ? stack_pop().i : -1;
+			int sslot = stack_pop().i;
+			struct page *out_page = out >= 0 && page_index_valid(out) ? heap_get_page(out) : NULL;
+			if (!page_index_valid(out) || (out_page && out_page->type != ARRAY_PAGE))
+				out = -1;
+			struct string *pattern = rslot >= 0 ? heap_get_string(rslot) : NULL;
+			struct string *subject = sslot >= 0 ? heap_get_string(sslot) : NULL;
+			bool ok = string_regex(subject, pattern, out, !strcmp(f->name, "Match"),
+					!strcmp(f->name, "SearchAll"));
+			heap_unref(rslot);
 			stack_push(ok);
 			return;
 		}

@@ -530,6 +530,18 @@ static void pe_msgwin_ensure_text_part(struct pe_msgwin *mw)
 	PE_SetZ(mw->text_no, PE_GetPartsZ(mw->parts_no) + 2);
 }
 
+// This backend creates GL textures on the render thread. Synchronous
+// completion still satisfies the VM's poll-then-dispatch contract.
+static bool PartsEngine_SetPartsCGThread(int no, struct string *name, int state)
+{
+	return PE_SetPartsCG(no, name, 0, state);
+}
+
+static bool PartsEngine_IsThreadLoading(int no, int state)
+{
+	return false;
+}
+
 void PartsEngine_SetMessageWindowActive(int no, bool active)
 {
 	(void)no; (void)active;
@@ -1140,6 +1152,10 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(SetLayoutBoxAlign, PE_SetLayoutBoxAlign),
 	    HLL_EXPORT(GetLayoutBoxAlign, PE_GetLayoutBoxAlign),
 	    HLL_EXPORT(Parts_SetPartsCG, PE_SetPartsCG),
+	    HLL_EXPORT(Parts_SetPartsCGThread, PartsEngine_SetPartsCGThread),
+	    HLL_EXPORT(Parts_SetPartsFlatThread, PE_SetPartsFlat),
+	    HLL_EXPORT(Parts_BuildPartsConstructionProcessThread, PE_BuildPartsConstructionProcess),
+	    HLL_EXPORT(Parts_IsThreadLoading, PartsEngine_IsThreadLoading),
 	    HLL_EXPORT(Parts_GetPartsCGName, PartsEngine_Parts_GetPartsCGName),
 	    HLL_EXPORT(Parts_SetPartsCGSurfaceArea, PE_SetPartsCGSurfaceArea),
 	    HLL_EXPORT(Parts_SetLoopCG, PE_SetLoopCG),
@@ -1232,6 +1248,10 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_TODO_EXPORT(Parts_GetResetTimerByChangeInputStatus, PartsEngine_Parts_GetResetTimerByChangeInputStatus),
 	    HLL_TODO_EXPORT(Parts_GetPartsDrag, PartsEngine_Parts_GetPartsDrag),
 	    HLL_EXPORT(Parts_GetParentPartsNumber, PE_GetParentPartsNumber),
+	    HLL_EXPORT(SetUserComponentName, PE_SetUserComponentName),
+	    HLL_EXPORT(GetUserComponentName, PE_GetUserComponentName),
+	    HLL_EXPORT(SetUserComponentData, PE_SetUserComponentData),
+	    HLL_EXPORT(GetUserComponentData, PE_GetUserComponentData),
 	    HLL_EXPORT(Parts_GetInputState, PE_GetInputState),
 	    HLL_TODO_EXPORT(Parts_GetOnCursorShowLinkPartsNumber, PartsEngine_Parts_GetOnCursorShowLinkPartsNumber),
 	    HLL_TODO_EXPORT(Parts_GetSoundNumber, PartsEngine_Parts_GetSoundNumber),

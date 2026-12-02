@@ -197,6 +197,12 @@ void exit_unref(int slot)
 	case VM_PAGE:
 		if (heap[slot].page) {
 			struct page *page = heap[slot].page;
+			if (page->type == DELEGATE_PAGE) {
+				while (page->nr_vars > 0) {
+					page->nr_vars -= 3;
+					delegate_release_environment(page->values + page->nr_vars, false);
+				}
+			}
 			for (int i = 0; i < page->nr_vars; i++) {
 				switch (variable_type(page, i, NULL, NULL)) {
 				case AIN_STRING:
@@ -213,6 +219,8 @@ void exit_unref(int slot)
 					break;
 				}
 			}
+			if (page->type == LOCAL_PAGE)
+				exit_unref(page->local.env_slot);
 			free_page(page);
 		}
 		break;

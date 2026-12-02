@@ -70,6 +70,7 @@ struct page {
 		// local-specific metadata
 		struct {
 			int struct_ptr;
+			int env_slot;
 		} local;
 		// array-specific metadata
 		struct {
@@ -146,6 +147,8 @@ struct page *delegate_append(struct page *dst, int obj, int fun);
 struct page *delegate_plusa(struct page *dst, struct page *add);
 struct page *delegate_minusa(struct page *dst, struct page *minus);
 struct page *delegate_clear(struct page *page);
+void delegate_release_environment(const union vm_value *entry, bool call_dtors);
+bool is_local_page_slot(int slot);
 bool delegate_get(struct page *page, int i, int *obj_out, int *fun_out);
 
 #endif /* SYSTEM4_PAGE_H */

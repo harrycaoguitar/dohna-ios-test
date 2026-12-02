@@ -387,7 +387,6 @@ static int _function_call(int fno, int return_address)
 	struct ain_function *f = &ain->functions[fno];
 	int slot = heap_alloc_slot(VM_PAGE);
 	heap_set_page(slot, alloc_page(LOCAL_PAGE, fno, f->nr_vars));
-	heap[slot].page->local.struct_ptr = -1;
 
 	call_stack[call_stack_ptr++] = (struct function_call) {
 		.fno = fno,
@@ -411,7 +410,22 @@ static int _function_call(int fno, int return_address)
 
 static void function_call(int fno, int return_address)
 {
+	int lexical_env = -1;
+	if (AIN_VERSION_GTE(ain, 14, 0) && call_stack_ptr > 0) {
+		// Some HLLs invoke a lambda immediately as a raw (receiver, fno)
+		// pair. The frame is still live and must be its actual lexical parent.
+		const char *lambda = strstr(ain->functions[fno].name, "<lambda : ");
+		if (lambda) {
+			const char *parent = ain->functions[call_stack[call_stack_ptr - 1].fno].name;
+			size_t len = strlen(parent);
+			lambda += sizeof("<lambda : ") - 1;
+			if (!strncmp(lambda, parent, len) && lambda[len] == '(')
+				lexical_env = local_page_slot();
+		}
+	}
 	int slot = _function_call(fno, return_address);
+	heap[slot].page->local.env_slot = lexical_env;
+	heap_ref(lexical_env);
 
 	// pop arguments, store in local page
 	struct ain_function *f = &ain->functions[fno];
@@ -492,6 +506,15 @@ static void delegate_call(int dg_no, int return_address)
 			heap[slot].page->values[i] = vm_copy(arg, dg->variables[i].type.data);
 		}
 
+		if (is_local_page_slot(obj)) {
+			// The lexical environment and the receiver are separate: member
+			// lambdas still need PUSHSTRUCTPAGE to reach the original object.
+			heap[slot].page->local.env_slot = obj;
+			heap_ref(obj);
+			obj = heap[obj].page->local.struct_ptr;
+			if (!page_index_valid(obj))
+				obj = -1;
+		}
 		set_struct_page(obj);
 		heap[slot].page->local.struct_ptr = obj;
 	} else {
@@ -2400,8 +2423,9 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int fun = stack_pop().i;
 		int obj = stack_pop().i;
 		int dg_i = stack_pop().i;
+		struct page *dg = delegate_new_from_method(obj, fun);
 		delete_page(dg_i);
-		heap_set_page(dg_i, delegate_new_from_method(obj, fun));
+		heap_set_page(dg_i, dg);
 		break;
 	}
 	case DG_ADD: {
@@ -2521,6 +2545,11 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case DG_NEW_FROM_METHOD: {
 		int fun = stack_pop().i;
 		int obj = stack_pop().i;
+		// AIN v14 encodes a lambda as (receiver or -1, function); bind its lexical frame
+		// now, not the unrelated caller that eventually invokes the delegate.
+		if (AIN_VERSION_GTE(ain, 14, 0) && fun > 0 && fun < ain->nr_functions
+		    && strstr(ain->functions[fun].name, "<lambda : "))
+			obj = local_page_slot();
 		stack_push(heap_alloc_page(delegate_new_from_method(obj, fun)));
 		break;
 	}
@@ -2563,32 +2592,12 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	// -- AIN v14 extended opcodes ---
 	case X_GETENV: {
-		// Consumes local page slot on stack, pushes parent closure page slot
-		if (stack_ptr > 0) stack_pop();
-		int env_slot = -1;
-		int cur_idx = call_stack_ptr - 1;
-		if (cur_idx >= 0) {
-			int spage = call_stack[cur_idx].struct_page;
-			if (spage > 0 && heap_index_valid(spage) && heap[spage].page && heap[spage].page->type == LOCAL_PAGE) {
-				env_slot = spage;
-			} else {
-				const char *fname = ain->functions[call_stack[cur_idx].fno].name;
-				const char *lam = strstr(fname, "<lambda : ");
-				if (lam) {
-					lam += 10;
-					for (int k = cur_idx - 1; k >= 0; k--) {
-						const char *pname = ain->functions[call_stack[k].fno].name;
-						size_t plen = strlen(pname);
-						if (plen > 0 && !strncmp(lam, pname, plen)) {
-							env_slot = call_stack[k].page_slot;
-							break;
-						}
-					}
-				}
-				if (env_slot < 0 && cur_idx > 0)
-					env_slot = call_stack[cur_idx - 1].page_slot;
-			}
-		}
+		int slot = stack_pop().i;
+		if (!is_local_page_slot(slot))
+			VM_ERROR("X_GETENV requires a local page: %d", slot);
+		int env_slot = heap[slot].page->local.env_slot;
+		if (!is_local_page_slot(env_slot))
+			VM_ERROR("X_GETENV has no bound closure environment");
 		stack_push(env_slot);
 		break;
 	}
@@ -2723,7 +2732,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		union vm_value *ref = stack_pop_var();
 		if (n == 1 && heap_index_valid(pageno) && heap[pageno].page) {
 			enum ain_data_type vt = variable_type(heap[pageno].page, varno, NULL, NULL);
-			if ((vt == AIN_STRING || vt == AIN_ARRAY || vt == AIN_WRAP || vt == AIN_REF_STRUCT || vt == AIN_REF_ARRAY || vt == AIN_REF_STRING) && vals[0].i > 0) {
+			if ((vt == AIN_STRING || vt == AIN_ARRAY || vt == AIN_WRAP || vt == AIN_DELEGATE || vt == AIN_REF_STRUCT || vt == AIN_REF_ARRAY || vt == AIN_REF_STRING) && vals[0].i > 0) {
 				heap_ref(vals[0].i);
 			}
 		}

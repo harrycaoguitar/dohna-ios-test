@@ -193,7 +193,7 @@ xsystem4 = [version_h,
             'hll/VSFile.c',
 ]
 
-xsystem4_deps = [libm, zlib, sdl2, ft2, ffi, cglm, sndfile, libsys4_dep] + gl_deps
+xsystem4_deps = [libm, zlib, sdl2, ft2, ffi, pcre2, cglm, sndfile, libsys4_dep] + gl_deps
 
 if avcodec.found() and avformat.found() and avutil.found() and swscale.found()
     xsystem4 += 'movie_ffmpeg.c'

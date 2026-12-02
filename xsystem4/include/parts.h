@@ -413,6 +413,10 @@ int PE_get_layoutbox_padding_left(int parts_no);
 int PE_get_layoutbox_padding_right(int parts_no);
 
 // activity.c
+void PE_SetUserComponentName(int parts_no, struct string *name);
+struct string *PE_GetUserComponentName(int parts_no);
+void PE_SetUserComponentData(int parts_no, struct string *key, struct string *value);
+struct string *PE_GetUserComponentData(int parts_no, struct string *key);
 bool PE_ReleaseActivity(struct string *name, struct page **erase_number_list);
 bool PE_activity_read_file(struct string *name, struct string *filename);
 bool PE_activity_is_loaded(struct string *name);

@@ -144,6 +144,17 @@ jobs:
           path: ios-deps
           key: ios-arm64-deps-v2-${{ runner.os }}
 
+      - name: Build PCRE2 for iOS
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch pcre2-10.49 https://github.com/PCRE2Project/pcre2.git build-pcre2-src
+          cmake -S build-pcre2-src -B build-pcre2 \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -DCMAKE_INSTALL_PREFIX="$PWD/ios-deps" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2GREP=OFF
+          cmake --build build-pcre2 --target install --parallel "$(sysctl -n hw.ncpu)"
+
       - name: Patch xsystem4 entry point for iOS launcher
         run: |
           # 将 xsystem4 主函数重命名为 xsystem4_main，由 ios_launcher.m 托管生命周期与沙盒路径

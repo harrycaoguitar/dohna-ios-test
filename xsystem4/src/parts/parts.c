@@ -980,6 +980,14 @@ void parts_release(int parts_no)
 		if (parts->sound_names[i])
 			free_string(parts->sound_names[i]);
 	}
+	if (parts->user_component_name)
+		free_string(parts->user_component_name);
+	for (int i = 0; i < parts->nr_uc_data; i++) {
+		free_string(parts->uc_keys[i]);
+		free_string(parts->uc_vals[i]);
+	}
+	free(parts->uc_keys);
+	free(parts->uc_vals);
 
 	// break parent/child relationships
 	while (!TAILQ_EMPTY(&parts->children)) {
@@ -1878,7 +1886,12 @@ int PE_GetPartsOriginPosMode(int parts_no)
 void PE_SetParentPartsNumber(int parts_no, int parent_parts_no)
 {
 	struct parts *parts = parts_get(parts_no);
-	parts->pending_parent = parent_parts_no;
+	struct parts *parent = (parent_parts_no > 0) ? parts_try_get(parent_parts_no) : NULL;
+	if (parent && parent != parts) {
+		parts_set_parent(parts, parent);
+	} else {
+		parts->pending_parent = parent_parts_no;
+	}
 	parts_component_dirty(parts);
 }
 
@@ -1888,6 +1901,53 @@ int PE_GetParentPartsNumber(int parts_no)
 	if (parts && parts->parent)
 		return parts->parent->no;
 	return AIN_VERSION_GTE(ain, 14, 0) ? 0 : -1;
+}
+
+void PE_SetUserComponentName(int parts_no, struct string *name)
+{
+	struct parts *parts = parts_get(parts_no);
+	if (parts->user_component_name)
+		free_string(parts->user_component_name);
+	parts->user_component_name = name ? string_ref(name) : NULL;
+}
+
+struct string *PE_GetUserComponentName(int parts_no)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (parts && parts->user_component_name)
+		return string_ref(parts->user_component_name);
+	return string_ref(&EMPTY_STRING);
+}
+
+void PE_SetUserComponentData(int parts_no, struct string *key, struct string *value)
+{
+	if (!key)
+		return;
+	struct parts *parts = parts_get(parts_no);
+	for (int i = 0; i < parts->nr_uc_data; i++) {
+		if (!strcmp(parts->uc_keys[i]->text, key->text)) {
+			free_string(parts->uc_vals[i]);
+			parts->uc_vals[i] = value ? string_ref(value) : string_ref(&EMPTY_STRING);
+			return;
+		}
+	}
+	int idx = parts->nr_uc_data++;
+	parts->uc_keys = xrealloc_array(parts->uc_keys, idx, parts->nr_uc_data, sizeof(struct string *));
+	parts->uc_vals = xrealloc_array(parts->uc_vals, idx, parts->nr_uc_data, sizeof(struct string *));
+	parts->uc_keys[idx] = string_ref(key);
+	parts->uc_vals[idx] = value ? string_ref(value) : string_ref(&EMPTY_STRING);
+}
+
+struct string *PE_GetUserComponentData(int parts_no, struct string *key)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || !key)
+		return string_ref(&EMPTY_STRING);
+	for (int i = 0; i < parts->nr_uc_data; i++) {
+		if (!strcmp(parts->uc_keys[i]->text, key->text))
+			return string_ref(parts->uc_vals[i]);
+	}
+	return string_ref(&EMPTY_STRING);
 }
 
 bool PE_SetPartsGroupNumber(possibly_unused int PartsNumber, possibly_unused int GroupNumber)
