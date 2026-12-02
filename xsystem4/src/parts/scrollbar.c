@@ -94,6 +94,9 @@ void parts_scrollbar_free(struct parts_scrollbar *s)
 {
 	free_resources(s);
 	free_string(s->cg_name);
+	for (int i = 0; i < 4; i++)
+		if (s->cg_override[i])
+			free_string(s->cg_override[i]);
 	free(s);
 }
 
@@ -128,6 +131,23 @@ static void load_cg(Texture *t, struct string *base, const char *infix, const ch
 	}
 }
 
+static void load_control_cg(Texture *t, struct parts_scrollbar *s, int control,
+		const char *infix, int look)
+{
+	struct string *override = s->cg_override[control];
+	if (override && override->size > 0) {
+		if (look >= 0) {
+			load_cg(t, override, "", parts_widget_look_suffix(look));
+			if (!t->handle)
+				load_cg(t, override, "", parts_widget_look_suffix_gbk(look));
+		}
+		if (!t->handle)
+			load_cg(t, override, "", "");
+	}
+	if (!t->handle)
+		load_cg(t, s->cg_name, infix, look < 0 ? "" : parts_widget_look_suffix(look));
+}
+
 static int calc_thumb_length(struct parts_scrollbar *s)
 {
 	if (!max_pos(s))
@@ -158,13 +178,12 @@ void parts_scrollbar_rebuild(struct parts *p)
 	free_resources(s);
 	for (int b = 0; b < 2; b++) {
 		for (int look = 0; look < PARTS_NR_LOOKS; look++) {
-			load_cg(&s->buttons[b][look], s->cg_name, buttons[s->horizontal][b],
-					parts_widget_look_suffix(look));
+			load_control_cg(&s->buttons[b][look], s, b, buttons[s->horizontal][b], look);
 		}
 	}
 	for (int state = 0; state < PARTS_NR_STATES; state++)
-		load_cg(&s->thumb[state], s->cg_name, thumb, parts_widget_look_suffix(state));
-	load_cg(&s->track, s->cg_name, track, "");
+		load_control_cg(&s->thumb[state], s, 2, thumb, state);
+	load_control_cg(&s->track, s, 3, track, -1);
 	s->thumb_length = calc_thumb_length(s);
 	s->length = max(s->length, s->leading + s->trailing + s->thumb_length);
 	for (int i = 0; i < PARTS_NR_STATES; i++)

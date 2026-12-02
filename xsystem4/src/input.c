@@ -182,11 +182,17 @@ static uint32_t last_keyevent_timestamp;
 #define DEFERRED_KEY_DELAY 10
 #endif
 
-// Stores a mouse button event synthesized from a touch event (valid if
-// .timestamp != 0). We defer such events to prevent games from handling
-// button down events before reading the pointer position.
-static SDL_MouseButtonEvent deferred_synthetic_mouse_event;
-#define SYNTHETIC_MOUSE_EVENT_DELAY 50
+// Keep a quick tap's press and release visible to the game's frame polling.
+struct touch_button_event {
+	SDL_MouseButtonEvent event;
+	STAILQ_ENTRY(touch_button_event) entry;
+};
+static STAILQ_HEAD(, touch_button_event) touch_buttons = STAILQ_HEAD_INITIALIZER(touch_buttons);
+static uint32_t touch_next_transition;
+static enum sact_keycode touch_button;
+static SDL_Point touch_position;
+static bool touch_position_valid;
+#define TOUCH_TRANSITION_DELAY 40
 
 static uint32_t long_touch_start_timestamp;
 static SDL_FRect long_touch_finger_rect;
@@ -222,19 +228,45 @@ void key_clear_flag(bool no_ctrl)
 	}
 }
 
+// SDL mouse events are in window points; the viewport is in drawable pixels
+// and uses a bottom-left origin. Convert before hit testing (including bars).
+static SDL_Rect mouse_viewport(void)
+{
+	int ww, wh, dw, dh;
+	SDL_GetWindowSize(sdl.window, &ww, &wh);
+	SDL_GL_GetDrawableSize(sdl.window, &dw, &dh);
+	if (ww <= 0 || wh <= 0 || dw <= 0 || dh <= 0)
+		return (SDL_Rect){0};
+	int top = dh - sdl.viewport.y - sdl.viewport.h;
+	int left = (int)((int64_t)sdl.viewport.x * ww / dw);
+	int right = (int)((int64_t)(sdl.viewport.x + sdl.viewport.w) * ww / dw);
+	int y = (int)((int64_t)top * wh / dh);
+	int bottom = (int)((int64_t)(top + sdl.viewport.h) * wh / dh);
+	return (SDL_Rect){left, y, right - left, bottom - y};
+}
+
 void mouse_get_pos(int *x, int *y)
 {
 	int wx, wy;
 	SDL_PumpEvents();
 	SDL_GetMouseState(&wx, &wy);
-	*x = (wx - sdl.viewport.x) * sdl.w / sdl.viewport.w;
-	*y = (wy - sdl.viewport.y) * sdl.h / sdl.viewport.h;
+	if (touch_position_valid) {
+		wx = touch_position.x;
+		wy = touch_position.y;
+	}
+	SDL_Rect vp = mouse_viewport();
+	*x = vp.w > 0 && wx >= vp.x && wx < vp.x + vp.w ? (wx - vp.x) * sdl.w / vp.w : -1;
+	*y = vp.h > 0 && wy >= vp.y && wy < vp.y + vp.h ? (wy - vp.y) * sdl.h / vp.h : -1;
 }
 
 void mouse_set_pos(int x, int y)
 {
-	int wx = x * sdl.viewport.w / sdl.w + sdl.viewport.x;
-	int wy = y * sdl.viewport.h / sdl.h + sdl.viewport.y;
+	SDL_Rect vp = mouse_viewport();
+	if (vp.w <= 0 || vp.h <= 0)
+		return;
+	touch_position_valid = false;
+	int wx = x * vp.w / sdl.w + vp.x;
+	int wy = y * vp.h / sdl.h + vp.y;
 	SDL_WarpMouseInWindow(sdl.window, wx, wy);
 }
 
@@ -284,17 +316,40 @@ static void mouse_event(SDL_MouseButtonEvent *e)
 
 static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 {
+	touch_position = (SDL_Point){e->x, e->y};
+	touch_position_valid = true;
 	if (e->state == SDL_PRESSED) {
 		// Touch outside the viewport is treated as right-click.
 		SDL_Point p = { .x = e->x, .y = e->y };
-		if (SDL_PointInRect(&p, &sdl.viewport))
-			key_state[VK_LBUTTON] = true;
-		else
-			key_state[VK_RBUTTON] = true;
-	} else {
-		key_state[VK_LBUTTON] = false;
-		key_state[VK_RBUTTON] = false;
+		SDL_Rect vp = mouse_viewport();
+		touch_button = e->button == SDL_BUTTON_RIGHT || !SDL_PointInRect(&p, &vp)
+			? VK_RBUTTON : VK_LBUTTON;
+		key_state[touch_button] = true;
+	} else if (touch_button) {
+		key_state[touch_button] = false;
+		touch_button = 0;
 	}
+}
+
+static void queue_touch_button(SDL_MouseButtonEvent e)
+{
+	struct touch_button_event *ev = xmalloc(sizeof(*ev));
+	ev->event = e;
+	STAILQ_INSERT_TAIL(&touch_buttons, ev, entry);
+}
+
+static void clear_touch_buttons(void)
+{
+	while (!STAILQ_EMPTY(&touch_buttons)) {
+		struct touch_button_event *ev = STAILQ_FIRST(&touch_buttons);
+		STAILQ_REMOVE_HEAD(&touch_buttons, entry);
+		free(ev);
+	}
+	if (touch_button)
+		key_state[touch_button] = false;
+	touch_button = 0;
+	touch_next_transition = 0;
+	touch_position_valid = false;
 }
 
 #define JOYAXIS_DEADZONE 13500
@@ -559,11 +614,12 @@ static void fire_deferred_events(void)
 {
 	uint32_t now = SDL_GetTicks();
 
-	// Flush the deferred mouse button event if it's older than 50ms.
-	if (deferred_synthetic_mouse_event.timestamp &&
-		deferred_synthetic_mouse_event.timestamp + SYNTHETIC_MOUSE_EVENT_DELAY < now) {
-		synthetic_mouse_event(&deferred_synthetic_mouse_event);
-		deferred_synthetic_mouse_event.timestamp = 0;
+	struct touch_button_event *ev = STAILQ_FIRST(&touch_buttons);
+	if (ev && (!touch_next_transition || SDL_TICKS_PASSED(now, touch_next_transition))) {
+		synthetic_mouse_event(&ev->event);
+		STAILQ_REMOVE_HEAD(&touch_buttons, entry);
+		free(ev);
+		touch_next_transition = now + TOUCH_TRANSITION_DELAY;
 	}
 	// Long touch emulates pressing the Ctrl key.
 	if (long_touch_start_timestamp && long_touch_start_timestamp + LONG_TOUCH_DURATION < now) {
@@ -609,6 +665,7 @@ static void handle_window_event(SDL_Event *e)
 		break;
 	case SDL_WINDOWEVENT_FOCUS_LOST:
 		keyboard_focus = false;
+		clear_touch_buttons();
 		break;
 	case SDL_WINDOWEVENT_SIZE_CHANGED:
 		gfx_update_screen_scale();
@@ -679,11 +736,17 @@ void handle_events(void)
 		case SDL_MOUSEBUTTONUP:
 		case SDL_MOUSEBUTTONDOWN:
 			if (e.button.which == SDL_TOUCH_MOUSEID) {
-				if (deferred_synthetic_mouse_event.timestamp)
-					synthetic_mouse_event(&deferred_synthetic_mouse_event);
-				deferred_synthetic_mouse_event = e.button;
+				queue_touch_button(e.button);
 			} else {
+				touch_position_valid = false;
 				mouse_event(&e.button);
+			}
+			break;
+		case SDL_MOUSEMOTION:
+			if (e.motion.which != SDL_TOUCH_MOUSEID) {
+				touch_position_valid = false;
+			} else if (touch_button && STAILQ_EMPTY(&touch_buttons)) {
+				touch_position = (SDL_Point){e.motion.x, e.motion.y};
 			}
 			break;
 		case SDL_MOUSEWHEEL:
@@ -697,7 +760,7 @@ void handle_events(void)
 				// The user is about to start a multi-touch gesture.
 				key_state[VK_LBUTTON] = false;
 				key_state[VK_RBUTTON] = false;
-				deferred_synthetic_mouse_event.timestamp = 0;
+				clear_touch_buttons();
 				long_touch_start_timestamp = 0;
 				scroll_gesture_y = -1.0f;
 				if (nf == 2) {
@@ -742,10 +805,10 @@ void handle_events(void)
 					SDL_GetMouseState(&mx, &my);
 					rclick.button.x = mx;
 					rclick.button.y = my;
-					SDL_PushEvent(&rclick);
+					queue_touch_button(rclick.button);
 					rclick.type = SDL_MOUSEBUTTONUP;
 					rclick.button.state = SDL_RELEASED;
-					SDL_PushEvent(&rclick);
+					queue_touch_button(rclick.button);
 				}
 			}
 			break;

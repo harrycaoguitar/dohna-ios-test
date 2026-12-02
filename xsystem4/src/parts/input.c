@@ -189,7 +189,9 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		if (!parts_is_button(parts))
 			clicked_parts = parts->no;
 
-		if (parts->type != PARTS_TYPE_BUTTON || parts->widget.button->enabled) {
+		// A checkbox emits its own click after updating the checked state.
+		if (parts->type != PARTS_TYPE_CHECKBOX &&
+				(parts->type != PARTS_TYPE_BUTTON || parts->widget.button->enabled)) {
 			parts_msg_push(parts, PARTS_MSG_MOUSE_CLICK,
 					"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
 			if (parts->type == PARTS_TYPE_BUTTON && AIN_VERSION_GTE(ain, 14, 0))

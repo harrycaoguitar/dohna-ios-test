@@ -888,6 +888,10 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 			else if (v->type == EX_LIST) sa = v->list;
 		}
 		if (cg_name && sa) {
+			// The editor serializes empty CG records for unused input states.
+			// Leave them as NONE so state selection falls back to the visible sprite.
+			if (state > 1 && !cg_name->size)
+				return;
 			PE_SetComponentType(no, 19, state);
 			if (cg_name->size > 0)
 				PE_SetPartsCG(no, cg_name, deform, state);
@@ -922,13 +926,19 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 			PE_SetComponentType(no, 21, state);
 			struct parts *p = parts_get(no);
 			struct parts_text *t = parts_get_text(p, state - 1);
-			// Find style fields safely (supports both Layout A: [2]=fc and Layout B: [4]=fc)
-			bool style_b = (!pactex_leaf_list(style, 2) && pactex_leaf_list(style, 4));
-			int face = pactex_leaf_int(style, style_b ? 2 : 0, 0);
-			int fsize = pactex_leaf_int(style, style_b ? 3 : 1, 24);
+			// The core style fields stay together; spacing may precede or follow them.
+			int color_field = 2;
+			if (!pactex_leaf_list(style, color_field)) {
+				if (pactex_leaf_list(style, 3))
+					color_field = 3;
+				else if (pactex_leaf_list(style, 4))
+					color_field = 4;
+			}
+			int face = pactex_leaf_int(style, color_field - 2, 0);
+			int fsize = pactex_leaf_int(style, color_field - 1, 24);
 			t->ts.face = (face == 0 || face == 1) ? face : 0;
 			t->ts.size = (fsize >= 6 && fsize <= 200) ? fsize : 24;
-			struct ex_list *fc = pactex_leaf_list(style, style_b ? 4 : 2);
+			struct ex_list *fc = pactex_leaf_list(style, color_field);
 			if (fc) {
 				t->ts.color = (SDL_Color){
 					pactex_list_int(fc, 0, 255),
@@ -936,11 +946,11 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 					pactex_list_int(fc, 2, 255), 255
 				};
 			}
-			float bw = pactex_leaf_float(style, style_b ? 5 : 3, 0.0f);
-			float ew = pactex_leaf_float(style, style_b ? 6 : 4, 0.0f);
+			float bw = pactex_leaf_float(style, color_field + 1, 0.0f);
+			float ew = pactex_leaf_float(style, color_field + 2, 0.0f);
 			t->ts.bold_width = (bw >= 0.0f && bw <= 16.0f) ? bw : 0.0f;
 			text_style_set_edge_width(&t->ts, (ew >= 0.0f && ew <= 16.0f) ? ew : 0.0f);
-			struct ex_list *ec = pactex_leaf_list(style, style_b ? 7 : 5);
+			struct ex_list *ec = pactex_leaf_list(style, color_field + 3);
 			if (ec) {
 				t->ts.edge_color = (SDL_Color){
 					pactex_list_int(ec, 0, 0),
@@ -948,8 +958,8 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 					pactex_list_int(ec, 2, 0), 255
 				};
 			}
-			t->ts.font_spacing = pactex_leaf_int(style, style_b ? 0 : 6, 0);
-			t->line_space = pactex_leaf_int(style, style_b ? 1 : 7, 12);
+			t->ts.font_spacing = pactex_leaf_int(style, color_field == 4 ? 0 : color_field + 4, 0);
+			t->line_space = pactex_leaf_int(style, color_field == 2 ? 7 : color_field - 3, 12);
 			if (sa) {
 				int sw = pactex_list_int(sa, 2, 0);
 				int sh = pactex_list_int(sa, 3, 0);
@@ -1091,19 +1101,25 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 			bool horizontal = !strcmp(type, "\xba\xe1\xb9\xf6\xb6\xaf\xcc\xf5"); // 横滚动条
 			if ((vertical || horizontal) && c->nr_children >= 11) {
 				struct parts_scrollbar *s = parts_get_scrollbar(p, horizontal);
-				s->length = pactex_leaf_int(c, 2, s->length);
-				s->thickness = pactex_leaf_int(c, 3, s->thickness);
-				s->leading = pactex_leaf_int(c, 4, s->leading);
-				s->trailing = pactex_leaf_int(c, 5, s->trailing);
-				s->total_size = pactex_leaf_int(c, 6, s->total_size);
-				s->view_size = pactex_leaf_int(c, 7, s->view_size);
-				s->pos = pactex_leaf_int(c, 8, s->pos);
-				s->rate = pactex_leaf_float(c, 9, s->rate);
-				s->move_size = pactex_leaf_int(c, 10, s->move_size);
+				// Some records put the base Flat name before the dimensions.
+				int first = pactex_leaf_str(c, 2) ? 3 : 2;
+				s->length = pactex_leaf_int(c, first, s->length);
+				s->thickness = pactex_leaf_int(c, first + 1, s->thickness);
+				s->leading = pactex_leaf_int(c, first + 2, s->leading);
+				s->trailing = pactex_leaf_int(c, first + 3, s->trailing);
+				s->total_size = pactex_leaf_int(c, first + 4, s->total_size);
+				s->view_size = pactex_leaf_int(c, first + 5, s->view_size);
+				s->pos = pactex_leaf_int(c, first + 6, s->pos);
+				s->rate = pactex_leaf_float(c, first + 7, s->rate);
+				s->move_size = pactex_leaf_int(c, first + 8, s->move_size);
 				struct string *cg = pactex_leaf_str(c, 1);
 				if (cg) {
 					free_string(s->cg_name);
 					s->cg_name = string_ref(cg);
+				}
+				for (int j = 0; j < 4; j++) {
+					struct string *override = pactex_leaf_str(c, first + 9 + j);
+					s->cg_override[j] = override ? string_ref(override) : NULL;
 				}
 				parts_scrollbar_rebuild(p);
 			} else if (c->nr_children == 5 && !c->children[2].is_leaf && !c->children[3].is_leaf && !c->children[4].is_leaf) {
@@ -1141,27 +1157,35 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 				struct ex_list *pad = pactex_leaf_list(c, 6);
 				PE_set_layoutbox_padding(no, pactex_list_int(pad, 0, 0), pactex_list_int(pad, 1, 0),
 					pactex_list_int(pad, 2, 0), pactex_list_int(pad, 3, 0));
-			} else if (c->nr_children == 16) {
+			} else if (c->nr_children == 16 || (c->nr_children == 22 &&
+			           !strcmp(type, "\xbc\xec\xb2\xe9\xa5\xdc\xa5\xc3\xa5\xaf\xa5\xb9"))) {
 				// ボタン (Button) — supports both Pactex child orders:
 				// Layout A (c[1]==EX_STRING): [1]=cg, [2]=sz, [3]=en, [4]=col, [5]=face, [6]=fsize,
 				//   [7]=fcol, [8]=bold, [9]=edge, [10]=ecol, [11]=flat, [12]=txt, [13]=align, [14]=fspace, [15]=lspace
 				// Layout B (c[1]==EX_INT): [1]=fspace, [2]=lspace, [3]=face, [4]=fsize, [5]=fcol,
 				//   [6]=bold, [7]=edge, [8]=ecol, [9]=txt, [10]=cg, [11]=align, [12]=sz, [13]=en, [14]=col, [15]=flat
 				bool layout_b = (c->children[1].is_leaf && c->children[1].leaf.value.type == EX_INT);
-				struct parts_button *button = parts_get_button(p);
-				struct parts_button_style *s = &button->style;
+				bool checkbox = c->nr_children == 22;
+				struct parts_checkbox *cb = checkbox ? parts_get_checkbox(p) : NULL;
+				struct parts_button *button = checkbox ? NULL : parts_get_button(p);
+				struct parts_button_style *s = checkbox ? &cb->style : &button->style;
 				struct string *cg = pactex_leaf_str(c, layout_b ? 10 : 1);
 				struct ex_list *sz = pactex_leaf_list(c, layout_b ? 12 : 2);
-				struct ex_list *col = pactex_leaf_list(c, layout_b ? 14 : 4);
+				struct ex_list *col = pactex_leaf_list(c, checkbox ? 13 : layout_b ? 14 : 4);
 				struct ex_list *fcol = pactex_leaf_list(c, layout_b ? 5 : 7);
 				struct ex_list *ecol = pactex_leaf_list(c, layout_b ? 8 : 10);
-				struct string *flat = pactex_leaf_str(c, layout_b ? 15 : 11);
+				struct string *flat = pactex_leaf_str(c, checkbox ? 14 : layout_b ? 15 : 11);
 				struct string *txt = pactex_leaf_str(c, layout_b ? 9 : 12);
 				if (sz) {
 					s->w = pactex_list_int(sz, 0, 100);
 					s->h = pactex_list_int(sz, 1, 40);
 				}
-				button->enabled = !!pactex_leaf_int(c, layout_b ? 13 : 3, 1);
+				if (checkbox) {
+					cb->checked = !!pactex_leaf_int(c, 16, 0);
+					cb->button_mode = !!pactex_leaf_int(c, 21, 0);
+				} else {
+					button->enabled = !!pactex_leaf_int(c, layout_b ? 13 : 3, 1);
+				}
 				if (col) {
 					s->r = pactex_list_int(col, 0, 200);
 					s->g = pactex_list_int(col, 1, 200);
@@ -1194,7 +1218,10 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 				s->text_align = pactex_leaf_int(c, layout_b ? 11 : 13, 5);
 				s->font.font_spacing = pactex_leaf_int(c, layout_b ? 1 : 14, 0);
 				s->line_space = pactex_leaf_int(c, layout_b ? 2 : 15, 12);
-				parts_button_rebuild(p);
+				if (checkbox)
+					parts_checkbox_rebuild(p);
+				else
+					parts_button_rebuild(p);
 			} else if (c->nr_children == 22 && pactex_leaf_list(c, 6)) {
 				// メッセージウィンドウ (MessageWindow):
 				// [3]=cg_name, [6]=text_area[x,y,w,h], [8]=font_face, [9]=font_size,

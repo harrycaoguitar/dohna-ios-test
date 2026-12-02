@@ -374,6 +374,10 @@ void gfx_update_screen_scale(void)
 {
 	int display_w, display_h;
 	SDL_GL_GetDrawableSize(sdl.window, &display_w, &display_h);
+	if (display_w <= 0 || display_h <= 0) {
+		sdl.viewport = (SDL_Rect){0};
+		return;
+	}
 
 	if (display_w * sdl.h == display_h * sdl.w) {
 		// The aspect ratios are the same, just scale appropriately.

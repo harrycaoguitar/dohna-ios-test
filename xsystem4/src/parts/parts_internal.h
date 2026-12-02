@@ -461,6 +461,7 @@ struct parts_scrollbar {
 	int move_size;
 	float rate;
 	struct string *cg_name;
+	struct string *cg_override[4]; // leading, trailing, thumb, track
 	Texture buttons[2][PARTS_NR_LOOKS];  // leading, trailing
 	Texture thumb[PARTS_NR_STATES];
 	Texture track;
