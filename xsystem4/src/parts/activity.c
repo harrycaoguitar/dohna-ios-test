@@ -854,13 +854,25 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 	// Check by child structure (encoding-independent!)
 	// Rect sprite: 7 children (type, rect_mode, tl, tr, bl, br, surface_area)
 	if (st_tree->nr_children == 7) {
+		// Some records place the surface area before the mode and corners.
+		struct ex_list *surface = pactex_leaf_list(st_tree, 1);
+		bool surface_first = surface && surface->nr_items == 4;
+		if (!surface_first)
+			surface = pactex_leaf_list(st_tree, 6);
 		PE_SetComponentType(no, 25, state);
-		struct ex_list *tl = pactex_leaf_list(st_tree, 2);
-		struct ex_list *br = pactex_leaf_list(st_tree, 5);
+		struct ex_list *tl = pactex_leaf_list(st_tree, surface_first ? 3 : 2);
+		struct ex_list *br = pactex_leaf_list(st_tree, surface_first ? 6 : 5);
 		int w = (tl && br) ? (int)(pactex_list_float(br, 0, 0) - pactex_list_float(tl, 0, 0)) : 0;
 		int h = (tl && br) ? (int)(pactex_list_float(br, 1, 0) - pactex_list_float(tl, 1, 0)) : 0;
 		if (w > 0 && h > 0)
 			PE_SetPartsRectangleDetectionSize(no, w, h, state);
+		int sw = pactex_list_int(surface, 2, 0);
+		int sh = pactex_list_int(surface, 3, 0);
+		if (sw > 0 && sh > 0) {
+			struct parts *part = parts_get(no);
+			parts_set_surface_area(part, &part->sprites[state - 1].common,
+					pactex_list_int(surface, 0, 0), pactex_list_int(surface, 1, 0), sw, sh);
+		}
 		return;
 	}
 	// CGDetection sprite (ＣＧ当たり判定): 2-3 children ([0]=type(STR), plus cg_name(STR))

@@ -2603,16 +2603,20 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case X_OP_SET: {
 		int arg = get_argument(0);
-		int cnt = arg & 0xFFFF;
+		int encoded_slots = arg & 0xFFFF;
 		int flags = (arg >> 16) & 0xFFFF;
-		if (cnt <= 0 || cnt > 16) cnt = 1;
+		// An option always carries a tag. The scalar form (1) still
+		// transfers two slots: the scalar payload and the Some/None tag.
+		int cnt = encoded_slots == 1 ? 2 : encoded_slots;
+		if (cnt < 2 || cnt > 16)
+			VM_ERROR("X_OP_SET invalid option width: %d", encoded_slots);
 		// Pops [dest_page, dest_varno, val_0..val_{cnt-1}], writes if valid, pushes cnt result slots
 		union vm_value vals[16];
 		for (int i = cnt - 1; i >= 0; i--)
 			vals[i] = stack_pop();
 		int32_t varno = stack_pop().i;
 		int32_t pageno = stack_pop().i;
-		if ((flags || cnt == 2) && vals[0].i > 0 && heap_index_valid(vals[0].i) &&
+		if ((flags || encoded_slots == 2) && vals[0].i > 0 && heap_index_valid(vals[0].i) &&
 		    (heap[vals[0].i].type == VM_PAGE || heap[vals[0].i].type == VM_STRING))
 			heap_ref(vals[0].i);
 		if (heap_index_valid(pageno) && heap[pageno].page && varno >= 0 && varno + cnt <= heap[pageno].page->nr_vars) {

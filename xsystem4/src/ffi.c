@@ -1714,6 +1714,26 @@ void hll_call(int libno, int fno, int type_arg)
 			stack_push(idx);
 			return;
 		}
+		if (!strcmp(f->name, "FindLast") && f->nr_arguments == 2) {
+			int kslot = stack_pop().i;
+			int sslot = stack_pop().i;
+			struct string *k = string_index_valid(kslot) ? heap_get_string(kslot) : NULL;
+			struct string *s = string_index_valid(sslot) ? heap_get_string(sslot) : NULL;
+			int found = -1;
+			if (s && k) {
+				int i = 0;
+				for (const char *p = s->text, *end = p + s->size; p <= end; i++) {
+					if ((size_t)(end - p) >= k->size && !memcmp(p, k->text, k->size))
+						found = i;
+					if (p == end)
+						break;
+					p += end - p >= 2 && SJIS_2BYTE(*p) ? 2 : 1;
+				}
+			}
+			heap_unref(kslot);
+			stack_push(found);
+			return;
+		}
 		if (!strcmp(f->name, "Contains") && f->nr_arguments == 2) {
 			int kslot = stack_pop().i;
 			int sslot = stack_pop().i;

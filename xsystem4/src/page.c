@@ -80,6 +80,9 @@ struct page *alloc_page(enum page_type type, int type_index, int nr_vars)
 	page->type = type;
 	page->index = type_index;
 	page->nr_vars = nr_vars;
+	// Cached allocations can previously have been a different page type.
+	// An ordinary array must not inherit the two-slot stride of an interface array.
+	memset(&page->array, 0, sizeof(page->array));
 	if (type == LOCAL_PAGE) {
 		page->local.struct_ptr = -1;
 		page->local.env_slot = -1;
