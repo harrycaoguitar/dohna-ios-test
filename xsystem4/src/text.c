@@ -236,15 +236,26 @@ float gfx_size_text(struct text_style *ts, const char *text)
 {
 	struct font_size *size = text_style_font_size(ts);
 	float edge_advance = gfx_text_advance_edges
-		? ts->edge_left + ts->edge_right + ceilf(ts->bold_width)*2
+		? 2 * (text_style_edge_width(ts) + ceilf(ts->bold_width))
 		: 0.0f;
-	float x = 0.0f;
+	float x = 0.0f, width = 0.0f;
 	while (*text) {
-		x += font_size_char(size, char_to_code(text, size->font->charmap));
-		x += edge_advance;
+		if (*text == '\n') {
+			width = max(width, x);
+			x = 0;
+			text++;
+			continue;
+		}
+		if (*text == '\r') {
+			text++;
+			continue;
+		}
+		float scale = *text == ' ' ? ts->space_scale_x : ts->scale_x;
+		x += font_size_char(size, char_to_code(text, size->font->charmap)) * scale * config.text_x_scale;
+		x += edge_advance + ts->font_spacing;
 		text = sjis_skip_char(text);
 	}
-	return x * ts->scale_x;;
+	return max(width, x);
 }
 
 float gfx_get_actual_font_size(unsigned face, float size)

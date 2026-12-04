@@ -88,10 +88,8 @@ static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rec
 		struct parts_common *c_common = &clipper->sprites[clipper->state].common;
 
 		// Calculate the inverse of the clipper's world matrix.
-		mat4 clip_mw = GLM_MAT4_IDENTITY_INIT;
-		glm_translate(clip_mw, (vec3) { clipper->global.pos.x, clipper->global.pos.y, 0 });
-		glm_rotate_z(clip_mw, glm_rad(clipper->local.rotation.z), clip_mw);
-		glm_scale(clip_mw, (vec3){ clipper->global.scale.x, clipper->global.scale.y, 1.0 });
+		mat4 clip_mw;
+		parts_world_transform(clipper, clip_mw);
 		glm_translate(clip_mw, (vec3){ c_common->origin_offset.x, c_common->origin_offset.y, 0 });
 		glm_scale(clip_mw, (vec3){ c_common->w, c_common->h, 1.0 });
 		mat4 clip_inv;
@@ -111,8 +109,63 @@ static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rec
 	gfx_run_job(&job);
 }
 
+bool parts_sprite_transform(struct parts *parts, struct parts_common *c, mat4 transform)
+{
+	float rot_x = glm_rad(-parts->global.rotation.x);
+	float rot_y = glm_rad(parts->global.rotation.y);
+	if (cosf(rot_x) * cosf(rot_y) <= 0.000001f)
+		return false;
+	parts_world_transform(parts, transform);
+	glm_translate(transform, (vec3){ c->origin_offset.x, c->origin_offset.y, 0 });
+	return true;
+}
+
+static void caption_bounds(struct parts *parts, float *left, float *right)
+{
+	if (!parts_is_visible(parts) || parts->global.alpha == 0)
+		return;
+	const struct parts_sprite *sprite = &parts->sprites[parts->state];
+	if (sprite->type == PARTS_SPRITE_TEXT && sprite->common.w > 0) {
+		float x = parts->global.pos.x + sprite->common.origin_offset.x * parts->global.scale.x;
+		float end = x + sprite->common.w * parts->global.scale.x;
+		*left = fminf(*left, fminf(x, end));
+		*right = fmaxf(*right, fmaxf(x, end));
+	}
+	struct parts *child;
+	PARTS_FOREACH_CHILD(child, parts)
+		caption_bounds(child, left, right);
+}
+
+static float caption_separation(struct parts *parts)
+{
+	for (; parts; parts = parts->parent) {
+		if (!parts->header_caption)
+			continue;
+		// Animated headings are built from independently positioned glyphs.
+		// Preserve their spacing while keeping the opening glyph on-screen.
+		float left = INFINITY, right = -INFINITY;
+		caption_bounds(parts, &left, &right);
+		float shift = fmaxf(0, 12 - left);
+		if (!parts->leading_caption)
+			return shift;
+		struct parts *lead = parts_try_get(parts->leading_caption);
+		if (!lead)
+			return shift;
+		float a_left = INFINITY, a_right = -INFINITY;
+		caption_bounds(lead, &a_left, &a_right);
+		float leading_shift = fmaxf(0, 12 - a_left);
+		return fmaxf(shift, a_right + leading_shift + 8 - left);
+	}
+	return 0;
+}
+
 static void parts_render_text(struct parts *parts, struct parts_text *t)
 {
+	mat4 base;
+	if (!parts_sprite_transform(parts, &t->common, base))
+		return;
+	base[3][0] += caption_separation(parts);
+
 	vec3 add_color = {
 		parts->global.add_color.r / 255.0f,
 		parts->global.add_color.g / 255.0f,
@@ -125,39 +178,44 @@ static void parts_render_text(struct parts *parts, struct parts_text *t)
 	};
 	float blend_rate = parts->global.alpha / 255.0;
 
-	int x = parts->global.pos.x + t->common.origin_offset.x;
-	int y = parts->global.pos.y + t->common.origin_offset.y;
+	set_draw_filter_blend_func(parts->draw_filter);
+	SDL_Rect surface = t->common.surface_area;
+	bool clipped = surface.w > 0 && surface.h > 0;
+	int y = 0;
 	for (int i = 0; i < t->nr_lines; i++) {
 		struct parts_text_line *line = &t->lines[i];
+		float x = 0;
 		for (int j = 0; j < line->nr_chars; j++) {
 			struct parts_text_char *ch = &line->chars[j];
-			mat4 mw_transform = WORLD_TRANSFORM(ch->t.w, ch->t.h, x, y);
-			Rectangle r = { 0, 0, ch->t.w, ch->t.h };
-			parts_render_texture(&ch->t, mw_transform, &r, blend_rate, add_color,
-					multiply_color, 0, parts->global.alpha_clipper_parts_no);
+			int gx = lroundf(x) - ch->off.x;
+			int gy = y - ch->off.y;
 			x += ch->advance;
+			Rectangle r = { 0, 0, ch->t.w, ch->t.h };
+			if (clipped) {
+				SDL_Rect clip = { surface.x - gx, surface.y - gy, surface.w, surface.h };
+				if (!SDL_IntersectRect(&r, &clip, &r))
+					continue;
+			}
+			mat4 mw_transform;
+			glm_mat4_copy(base, mw_transform);
+			glm_translate(mw_transform, (vec3){ gx, gy, 0 });
+			glm_scale(mw_transform, (vec3){ ch->t.w, ch->t.h, 1 });
+			mw_transform[0][2] = mw_transform[1][2] = mw_transform[2][2] = mw_transform[3][2] = 0.0f;
+			parts_render_texture(&ch->t, mw_transform, &r, blend_rate, add_color,
+					multiply_color, parts->draw_filter, parts->global.alpha_clipper_parts_no);
 		}
-		x = parts->global.pos.x + t->common.origin_offset.x;
-		y += line->height + t->line_space;
+		y += (int)line->height + t->line_space;
 	}
+	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
 }
 
 static void parts_render_cg(struct parts *parts, struct parts_common *common)
 {
-	float rot_x = glm_rad(-parts->global.rotation.x);
-	float rot_y = glm_rad(parts->global.rotation.y);
-	if (cosf(rot_x) * cosf(rot_y) <= 0.000001f)
+	mat4 mw_transform;
+	if (!parts_sprite_transform(parts, common, mw_transform))
 		return;
 
 	set_draw_filter_blend_func(parts->draw_filter);
-
-	mat4 mw_transform = GLM_MAT4_IDENTITY_INIT;
-	glm_translate(mw_transform, (vec3) { parts->global.pos.x, parts->global.pos.y, 0 });
-	glm_rotate_x(mw_transform, rot_x, mw_transform);
-	glm_rotate_y(mw_transform, rot_y, mw_transform);
-	glm_rotate_z(mw_transform, glm_rad(parts->local.rotation.z), mw_transform);
-	glm_scale(mw_transform, (vec3){ parts->global.scale.x, parts->global.scale.y, 1.0 });
-	glm_translate(mw_transform, (vec3){ common->origin_offset.x, common->origin_offset.y, 0 });
 
 	// A scrollbar texture can be larger than the part.
 	float w = parts_is_scrollbar(parts) ? common->texture.w : common->w;
@@ -462,10 +520,7 @@ static void parts_render_flat(struct parts *parts, struct parts_flat *f)
 		return;
 
 	struct flat_draw_ctx ctx;
-	glm_mat4_identity(ctx.matrix);
-	glm_translate(ctx.matrix, (vec3){ parts->global.pos.x, parts->global.pos.y, 0 });
-	glm_rotate_z(ctx.matrix, glm_rad(parts->local.rotation.z), ctx.matrix);
-	glm_scale(ctx.matrix, (vec3){ parts->global.scale.x, parts->global.scale.y, 1.0f });
+	parts_world_transform(parts, ctx.matrix);
 	ctx.alpha = parts->global.alpha / 255.0f;
 	glm_vec3_zero(ctx.add_color);
 	glm_vec3_one(ctx.mul_color);
@@ -501,10 +556,8 @@ static void parts_render_flash_shape(struct parts *parts, struct parts_flash *f,
 	if (!src)
 		ERROR("undefined bitmap id %d", tag->fill_style.bitmap_id);
 
-	mat4 mw_transform = GLM_MAT4_IDENTITY_INIT;
-	glm_translate(mw_transform, (vec3) { parts->global.pos.x, parts->global.pos.y, 0 });
-	glm_rotate_z(mw_transform, parts->local.rotation.z, mw_transform);
-	glm_scale(mw_transform, (vec3){ parts->global.scale.x, parts->global.scale.y, 1.0 });
+	mat4 mw_transform;
+	parts_world_transform(parts, mw_transform);
 	glm_translate(mw_transform, (vec3){ f->common.origin_offset.x, f->common.origin_offset.y, 0 });
 
 	glm_mul(mw_transform, obj->matrix, mw_transform);
@@ -598,17 +651,11 @@ static void parts_render_flash(struct parts *parts, struct parts_flash *f)
 	}
 }
 
-void parts_render(struct parts *parts)
+static void parts_render_sprite(struct parts *parts)
 {
-	if (!parts_is_visible(parts))
+	// CG detectors retain the CG for hit testing, but never paint it.
+	if (parts->raw_component_type == 27)
 		return;
-	if (parts->linked_to >= 0) {
-		struct parts *link_parts = parts_get(parts->linked_to);
-		if (!link_parts->is_hovered)
-			return;
-	}
-
-	// render
 	struct parts_sprite *sprite = &parts->sprites[parts->state];
 	switch (sprite->type) {
 	case PARTS_SPRITE_NONE:
@@ -637,6 +684,44 @@ void parts_render(struct parts *parts)
 		parts_render_3dlayer(parts, &sprite->layer3d);
 		break;
 	}
+}
+
+void parts_render(struct parts *parts)
+{
+	if (!parts_is_visible(parts))
+		return;
+	if (parts->linked_to >= 0 && !parts_get(parts->linked_to)->is_hovered)
+		return;
+
+	Rectangle clip;
+	if (!parts_get_clip_rect(parts, &clip)) {
+		parts_render_sprite(parts);
+		return;
+	}
+	Rectangle view = { 0, 0, config.view_width, config.view_height };
+	if (!SDL_IntersectRect(&view, &clip, &clip))
+		return;
+
+	GLint viewport[4], old_box[4];
+	glGetIntegerv(GL_VIEWPORT, viewport);
+	glGetIntegerv(GL_SCISSOR_BOX, old_box);
+	GLboolean was_enabled = glIsEnabled(GL_SCISSOR_TEST);
+	// The parts world-to-view matrix maps logical Y=0 to GL's bottom
+	// row of the render texture, before the final presentation flip.
+	int left = viewport[0] + (int)((int64_t)clip.x * viewport[2] / view.w);
+	int bottom = viewport[1] + (int)((int64_t)clip.y * viewport[3] / view.h);
+	int right = viewport[0] + (int)((int64_t)(clip.x + clip.w) * viewport[2] / view.w);
+	int top = viewport[1] + (int)((int64_t)(clip.y + clip.h) * viewport[3] / view.h);
+	Rectangle box = { left, bottom, right - left, top - bottom };
+	Rectangle old = { old_box[0], old_box[1], old_box[2], old_box[3] };
+	if (was_enabled && !SDL_IntersectRect(&box, &old, &box))
+		return;
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(box.x, box.y, box.w, box.h);
+	parts_render_sprite(parts);
+	glScissor(old.x, old.y, old.w, old.h);
+	if (!was_enabled)
+		glDisable(GL_SCISSOR_TEST);
 }
 
 void parts_render_family(struct parts *parts)

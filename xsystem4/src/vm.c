@@ -73,6 +73,68 @@ int32_t call_stack_ptr = 0;
 
 struct ain *ain;
 size_t instr_ptr = 0;
+static size_t aref_temporary_consumer;
+static int aref_temporary = -1;
+static size_t owned_ref_assignment;
+static int owned_ref_slot = -1;
+static int16_t get_opcode(size_t addr);
+static struct {
+	int slot;
+	int position;
+	uint32_t sequence;
+} recent_value_copies[16];
+static unsigned next_value_copy;
+
+static void record_value_copy(int slot)
+{
+	unsigned i = next_value_copy++ % (sizeof(recent_value_copies) / sizeof(*recent_value_copies));
+	recent_value_copies[i].slot = slot;
+	recent_value_copies[i].position = stack_ptr - 1;
+	recent_value_copies[i].sequence = heap_get_seq(slot);
+}
+
+static bool consume_value_copy(int slot, int position)
+{
+	if (!page_index_valid(slot) || heap[slot].ref != 1)
+		return false;
+	for (size_t i = 0; i < sizeof(recent_value_copies) / sizeof(*recent_value_copies); i++) {
+		if (recent_value_copies[i].slot == slot &&
+				recent_value_copies[i].position == position &&
+				recent_value_copies[i].sequence == heap[slot].seq) {
+			recent_value_copies[i].sequence = 0;
+			return true;
+		}
+	}
+	return false;
+}
+
+// A fresh heap object stored through the compiler's temporary assignment
+// transfers the reference already on the stack.
+static void record_owned_ref_temporary(int slot, size_t ip)
+{
+	if (ip > ain->code_size || ain->code_size - ip < 40 || !page_index_valid(slot))
+		return;
+	size_t start = ip;
+	const enum opcode pattern[] = {
+		PUSHLOCALPAGE, PUSH, X_REF, DELETE, PUSHLOCALPAGE, PUSH, X_MOV, X_ASSIGN
+	};
+	for (size_t i = 0; i < sizeof(pattern) / sizeof(*pattern); i++) {
+		if (ip + 2 > ain->code_size || (get_opcode(ip) & ~OPTYPE_MASK) != pattern[i])
+			return;
+		if (pattern[i] == X_ASSIGN) {
+			if (LittleEndian_getDW(ain->code, start + 4) != LittleEndian_getDW(ain->code, start + 20) ||
+					LittleEndian_getDW(ain->code, start + 10) != 1 ||
+					LittleEndian_getDW(ain->code, start + 26) != 3 ||
+					LittleEndian_getDW(ain->code, start + 30) != 2 ||
+					LittleEndian_getDW(ain->code, ip + 2) != 1)
+				return;
+			owned_ref_assignment = ip;
+			owned_ref_slot = slot;
+			return;
+		}
+		ip += instruction_width(pattern[i]);
+	}
+}
 
 bool vm_reset_once = false;
 
@@ -80,6 +142,27 @@ bool vm_reset_once = false;
 static int16_t get_opcode(size_t addr)
 {
 	return LittleEndian_getW(ain->code, addr);
+}
+
+static bool lambda_uses_environment(int fno)
+{
+	// Nested lambda bodies are embedded in their parent's code and can
+	// follow more than one lexical link.
+	for (size_t ip = ain->functions[fno].address; ip + 2 <= ain->code_size; ) {
+		unsigned op = get_opcode(ip) & ~OPTYPE_MASK;
+		if (op >= NR_OPCODES)
+			return true;
+		size_t width = instruction_width(op);
+		if (width < 2 || width > ain->code_size - ip)
+			return true;
+		if (op == X_GETENV)
+			return true;
+		if (op == ENDFUNC && width >= 6 &&
+				LittleEndian_getDW(ain->code, ip + 2) == (uint32_t)fno)
+			return false;
+		ip += width;
+	}
+	return true;
 }
 
 static const char *current_instruction_name(void)
@@ -188,6 +271,38 @@ union vm_value stack_pop(void)
 {
 	stack_ptr--;
 	return stack[stack_ptr];
+}
+
+static bool a_ref_borrows_for_array_insert(const struct page *object)
+{
+	if (!object || object->type != STRUCT_PAGE || !AIN_VERSION_GTE(ain, 14, 0)
+	    || stack_ptr < 2)
+		return false;
+
+	size_t next = instr_ptr + instruction_width(A_REF);
+	if (next > ain->code_size || ain->code_size - next < instruction_width(CALLHLL)
+	    || get_opcode(next) != CALLHLL)
+		return false;
+
+	int lib_no = LittleEndian_getDW(ain->code, next + 2);
+	int fun_no = LittleEndian_getDW(ain->code, next + 6);
+	int type_arg = LittleEndian_getDW(ain->code, next + 10);
+	if ((type_arg & 0xffff) != 2 || lib_no < 0 || lib_no >= ain->nr_libraries)
+		return false;
+
+	const struct ain_library *lib = &ain->libraries[lib_no];
+	if (strcmp(lib->name, "Array") || fun_no < 0 || fun_no >= lib->nr_functions)
+		return false;
+	const struct ain_hll_function *fun = &lib->functions[fun_no];
+	if (strcmp(fun->name, "Insert") || fun->nr_arguments != 3)
+		return false;
+
+	int receiver = stack_peek(1).i;
+	if (!heap_index_valid(receiver) || heap[receiver].type != VM_PAGE)
+		return false;
+	const struct page *array = heap[receiver].page;
+	return array && array->type == ARRAY_PAGE && array->a_type == AIN_ARRAY_STRUCT
+	    && array->array.rank == 1 && array->array.struct_type == object->index;
 }
 
 static union vm_value *stack_peek_ptr(int n)
@@ -410,6 +525,9 @@ static int _function_call(int fno, int return_address)
 
 static void function_call(int fno, int return_address)
 {
+	bool direct_value_call = AIN_VERSION_GTE(ain, 14, 0) && return_address != VM_RETURN &&
+		instr_ptr + instruction_width(CALLFUNC) == (size_t)return_address &&
+		get_opcode(instr_ptr) == CALLFUNC;
 	int lexical_env = -1;
 	if (AIN_VERSION_GTE(ain, 14, 0) && call_stack_ptr > 0) {
 		// Some HLLs invoke a lambda immediately as a raw (receiver, fno)
@@ -431,12 +549,17 @@ static void function_call(int fno, int return_address)
 	struct ain_function *f = &ain->functions[fno];
 	for (int i = f->nr_args - 1; i >= 0; i--) {
 		heap[slot].page->values[i] = stack_pop();
-		switch (f->vars[i].type.data) {
+		enum ain_data_type type = f->vars[i].type.data;
+		switch (type) {
 		case AIN_REF_TYPE:
-			heap_ref(heap[slot].page->values[i].i);
+			// AIN v14 scalar references pass a borrowed page and offset.
+			if (!AIN_VERSION_GTE(ain, 14, 0) || (type != AIN_REF_INT &&
+					type != AIN_REF_BOOL && type != AIN_REF_FLOAT && type != AIN_REF_LONG_INT))
+				heap_ref(heap[slot].page->values[i].i);
 			break;
 		case AIN_STRUCT:
-			if (AIN_VERSION_GTE(ain, 14, 0))
+			if (AIN_VERSION_GTE(ain, 14, 0) &&
+					(!direct_value_call || !consume_value_copy(heap[slot].page->values[i].i, stack_ptr)))
 				heap_ref(heap[slot].page->values[i].i);
 			break;
 		default:
@@ -457,7 +580,7 @@ static void method_call(int fno, int return_address)
 
 static void vm_execute(void);
 
-static int ain_type_return_slots(struct ain_type *t)
+static int ain_type_return_slots(const struct ain_type *t)
 {
 	switch (t->data) {
 	case AIN_VOID:
@@ -476,6 +599,13 @@ static int ain_type_return_slots(struct ain_type *t)
 	default:
 		return 1;
 	}
+}
+
+static int ain_array_element_slots(const struct ain_type *type)
+{
+	if (type && type->data == AIN_OPTION)
+		return 1 + ain_array_element_slots(type->array_type);
+	return type ? ain_type_return_slots(type) : 1;
 }
 
 static void delegate_call(int dg_no, int return_address)
@@ -503,7 +633,14 @@ static void delegate_call(int dg_no, int return_address)
 		int nr_arg_slots = dg->nr_variables > dg->nr_arguments ? dg->nr_variables : dg->nr_arguments;
 		for (int i = 0; i < nr_arg_slots; i++) {
 			union vm_value arg = stack_peek((nr_arg_slots + 1) - i);
-			heap[slot].page->values[i] = vm_copy(arg, dg->variables[i].type.data);
+			const struct ain_type *type = &dg->variables[i].type;
+			bool scalar_ref = AIN_VERSION_GTE(ain, 14, 0) && type->data == AIN_WRAP &&
+				type->array_type && (type->array_type->data == AIN_INT ||
+				type->array_type->data == AIN_BOOL || type->array_type->data == AIN_FLOAT ||
+				type->array_type->data == AIN_LONG_INT);
+			// ref scalar arguments borrow (page, offset). The callback never
+			// owns the caller's local frame and does not delete it on return.
+			heap[slot].page->values[i] = scalar_ref ? arg : vm_copy(arg, type->data);
 		}
 
 		if (is_local_page_slot(obj)) {
@@ -565,8 +702,20 @@ void vm_call(int fno, int struct_page)
 
 static void function_return(void)
 {
-	unref_call_frame(&call_stack[call_stack_ptr-1]);
-	instr_ptr = call_stack[call_stack_ptr-1].return_address;
+	struct function_call *frame = &call_stack[call_stack_ptr - 1];
+	unref_call_frame(frame);
+	instr_ptr = frame->return_address;
+	if (AIN_VERSION_GTE(ain, 14, 0) && stack_ptr > 0) {
+		const struct ain_type *result = &ain->functions[frame->fno].return_type;
+		enum ain_data_type type = result->data;
+		size_t call = frame->call_address;
+		bool constructed = call < ain->code_size && ain->code_size - call >= instruction_width(NEW) &&
+			(get_opcode(call) & ~OPTYPE_MASK) == NEW && call + instruction_width(NEW) == instr_ptr;
+		bool struct_ref = type == AIN_WRAP && result->array_type &&
+			result->array_type->data == AIN_STRUCT;
+		if (constructed || struct_ref || type == AIN_REF_STRUCT || type == AIN_STRUCT || type == AIN_ARRAY)
+			record_owned_ref_temporary(stack[stack_ptr - 1].i, instr_ptr);
+	}
 	call_stack_ptr--;
 }
 
@@ -580,15 +729,61 @@ static const SDL_MessageBoxButtonData stop_continue_buttons[] = {
 	{ 0, 0, "Continue" },
 };
 
-static struct string *get_func_stack_name(int index)
+void vm_copy_save_file(void)
 {
-	int i = call_stack_ptr - (1 + index);
-	if (i < 0 || i >= call_stack_ptr) {
+	int src = stack_pop().i;
+	int dst = stack_pop().i;
+	bool copied = false;
+	if (string_index_valid(src) && string_index_valid(dst)) {
+		char *source = savedir_path(heap_get_string(src)->text);
+		char *dest = savedir_path(heap_get_string(dst)->text);
+		copied = file_copy(source, dest);
+		free(source);
+		free(dest);
+	}
+	heap_unref(src);
+	heap_unref(dst);
+	stack_push(copied);
+}
+
+struct string *vm_get_func_stack_name(int index)
+{
+	if (index < 0 || index >= call_stack_ptr) {
 		return string_ref(&EMPTY_STRING);
 	}
+	int i = call_stack_ptr - 1 - index;
 	struct function_call *call = &call_stack[i];
 	struct ain_function *fun = &ain->functions[call->fno];
 	return cstr_to_string(fun->name);
+}
+
+void vm_hll_resume_save(void)
+{
+	int index = stack_pop().i;
+	int page = stack_pop().i;
+	int file_slot = stack_pop().i;
+	int key_slot = stack_pop().i;
+	struct string *key = string_ref(heap_get_string(key_slot));
+	struct string *file = string_ref(heap_get_string(file_slot));
+	heap_unref(key_slot);
+	heap_unref(file_slot);
+	int result = vm_save_hll_image(key->text, file->text);
+	free_string(key);
+	free_string(file);
+	heap_get_page(page)->values[index].i = result;
+	stack_push(1);
+}
+
+void vm_hll_resume_load(void)
+{
+	int file_slot = stack_pop().i;
+	int key_slot = stack_pop().i;
+	struct string *key = string_ref(heap_get_string(key_slot));
+	struct string *file = string_ref(heap_get_string(file_slot));
+	vm_load_image(key->text, file->text);
+	free_string(key);
+	free_string(file);
+	stack_push(0);
 }
 
 static void system_call(enum syscall_code code)
@@ -758,7 +953,7 @@ static void system_call(enum syscall_code code)
 		break;
 	}
 	case SYS_GET_FUNC_STACK_NAME: { // system.GetFuncStackName(int nIndex)
-		stack_push_string(get_func_stack_name(stack_pop().i));
+		stack_push_string(vm_get_func_stack_name(stack_pop().i));
 		break;
 	}
 	case SYS_PEEK: {// system.Peek(void)
@@ -836,15 +1031,7 @@ static void system_call(enum syscall_code code)
 		break;
 	}
 	case SYS_COPY_SAVE_FILE: { // system.CopySaveFile(string szDestFileName, string szSourceFileName)
-		int src = stack_pop().i;
-		int dst = stack_pop().i;
-		char *u_src = savedir_path(heap_get_string(src)->text);
-		char *u_dst = savedir_path(heap_get_string(dst)->text);
-		stack_push(file_copy(u_src, u_dst));
-		free(u_src);
-		free(u_dst);
-		heap_unref(src);
-		heap_unref(dst);
+		vm_copy_save_file();
 		break;
 	}
 	default:
@@ -1147,7 +1334,13 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	case CALLHLL: {
-		hll_call(get_argument(0), get_argument(1), AIN_VERSION_GTE(ain, 11, 0) ? get_argument(2) : 0);
+		int temporary = aref_temporary_consumer == instr_ptr ? aref_temporary : -1;
+		aref_temporary = -1;
+		int lib = get_argument(0), fun = get_argument(1);
+		hll_call(lib, fun, AIN_VERSION_GTE(ain, 11, 0) ? get_argument(2) : 0, temporary);
+		if (AIN_VERSION_GTE(ain, 14, 0) && stack_ptr > 0 &&
+				ain->libraries[lib].functions[fun].return_type.data == AIN_ARRAY)
+			record_owned_ref_temporary(stack_peek(0).i, instr_ptr + instruction_width(CALLHLL));
 		break;
 	}
 	case RETURN: {
@@ -1942,11 +2135,23 @@ static enum opcode execute_instruction(enum opcode opcode)
 		}
 		if (heap[array].type == VM_STRING) {
 			stack_push_string(string_ref(heap_get_string(array)));
+			aref_temporary_consumer = instr_ptr + instruction_width(A_REF);
+			aref_temporary = stack_peek(0).i;
+			break;
+		}
+		// Insert retains the object. Cloning here would detach it from its delegates.
+		if (heap[array].type == VM_PAGE && a_ref_borrows_for_array_insert(heap[array].page)) {
+			stack_push(array);
 			break;
 		}
 		int slot = heap_alloc_slot(VM_PAGE);
 		heap_set_page(slot, copy_page(heap[array].page));
 		stack_push(slot);
+		if (AIN_VERSION_GTE(ain, 14, 0) && heap[slot].page &&
+				heap[slot].page->type == STRUCT_PAGE)
+			record_value_copy(slot);
+		aref_temporary_consumer = instr_ptr + instruction_width(A_REF);
+		aref_temporary = slot;
 		break;
 	}
 	case A_NUMOF: {
@@ -2338,7 +2543,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	case SH_S_ASSIGN_CALLSYS19: {
-		struct string *name = get_func_stack_name(stack_pop().i);
+		struct string *name = vm_get_func_stack_name(stack_pop().i);
 		heap_string_assign(stack_pop().i, name);
 		free_string(name);
 		break;
@@ -2548,7 +2753,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		// AIN v14 encodes a lambda as (receiver or -1, function); bind its lexical frame
 		// now, not the unrelated caller that eventually invokes the delegate.
 		if (AIN_VERSION_GTE(ain, 14, 0) && fun > 0 && fun < ain->nr_functions
-		    && strstr(ain->functions[fun].name, "<lambda : "))
+		    && strstr(ain->functions[fun].name, "<lambda : ") && lambda_uses_environment(fun))
 			obj = local_page_slot();
 		stack_push(heap_alloc_page(delegate_new_from_method(obj, fun)));
 		break;
@@ -2616,12 +2821,19 @@ static enum opcode execute_instruction(enum opcode opcode)
 			vals[i] = stack_pop();
 		int32_t varno = stack_pop().i;
 		int32_t pageno = stack_pop().i;
-		if ((flags || encoded_slots == 2) && vals[0].i > 0 && heap_index_valid(vals[0].i) &&
-		    (heap[vals[0].i].type == VM_PAGE || heap[vals[0].i].type == VM_STRING))
-			heap_ref(vals[0].i);
-		if (heap_index_valid(pageno) && heap[pageno].page && varno >= 0 && varno + cnt <= heap[pageno].page->nr_vars) {
+		if (page_index_valid(pageno) && heap[pageno].page && varno >= 0 &&
+				varno <= heap[pageno].page->nr_vars - cnt) {
+			union vm_value *dest = &heap[pageno].page->values[varno];
+			const bool owns_payload = flags & 1;
+			const int old = owns_payload && dest[cnt - 1].i == 0 ? dest[0].i : -1;
+			// Publish the new option before invoking the old object's
+			// destructor, which may re-enter the VM.
+			if ((owns_payload || encoded_slots == 2) && vals[cnt - 1].i == 0)
+				heap_ref(vals[0].i);
 			for (int i = 0; i < cnt; i++)
-				heap[pageno].page->values[varno + i] = vals[i];
+				dest[i] = vals[i];
+			if (old > 0)
+				heap_unref(old);
 		}
 		for (int i = 0; i < cnt; i++)
 			stack_push(vals[i]);
@@ -2735,10 +2947,15 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int32_t pageno = stack_peek(1).i;
 		union vm_value *ref = stack_pop_var();
 		if (n == 1 && heap_index_valid(pageno) && heap[pageno].page) {
-			enum ain_data_type vt = variable_type(heap[pageno].page, varno, NULL, NULL);
-			if ((vt == AIN_STRING || vt == AIN_ARRAY || vt == AIN_WRAP || vt == AIN_DELEGATE || vt == AIN_REF_STRUCT || vt == AIN_REF_ARRAY || vt == AIN_REF_STRING) && vals[0].i > 0) {
+			enum ain_data_type type = variable_type(heap[pageno].page, varno, NULL, NULL);
+			size_t next = instr_ptr + instruction_width(X_ASSIGN);
+			bool retained = next + 2 <= ain->code_size && get_opcode(next) == SP_INC;
+			bool transferred = owned_ref_assignment == instr_ptr && owned_ref_slot == vals[0].i;
+			if (owned_ref_assignment == instr_ptr)
+				owned_ref_slot = -1;
+			if (!retained && !transferred && (type == AIN_WRAP || type == AIN_REF_STRUCT ||
+					type == AIN_REF_ARRAY || type == AIN_REF_STRING) && vals[0].i > 0)
 				heap_ref(vals[0].i);
-			}
 		}
 		for (int i = 0; i < n; i++) {
 			ref[i] = vals[i];
@@ -2760,6 +2977,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 		union vm_value *var = stack_pop_var();
 		int st = -1;
 		int es = 1;
+		bool struct_refs = false;
+		bool option_element = false;
 		enum ain_data_type dt = AIN_ARRAY_INT;
 		if (heap_index_valid(pageno) && heap[pageno].page) {
 			struct page *owner = heap[pageno].page;
@@ -2772,8 +2991,9 @@ static enum opcode execute_instruction(enum opcode opcode)
 				t = &ain->functions[owner->index].vars[varno].type;
 			if (t) {
 				struct ain_type *elem = t->array_type;
-				if (elem && ain_type_return_slots(elem) == 2)
-					es = 2;
+				struct_refs = elem && elem->data == AIN_WRAP;
+				option_element = elem && elem->data == AIN_OPTION;
+				es = ain_array_element_slots(elem);
 				while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type)
 					elem = elem->array_type;
 				st = (elem && elem->struc >= 0) ? elem->struc : t->struc;
@@ -2791,14 +3011,17 @@ static enum opcode execute_instruction(enum opcode opcode)
 			}
 		}
 		int slot = heap_alloc_slot(VM_PAGE);
-		if (es == 2) {
-			struct page *ap = alloc_page(ARRAY_PAGE, AIN_ARRAY_INT, dim.i > 0 ? dim.i * 2 : 0);
+		if (es > 1) {
+			if (dim.i > INT_MAX / es)
+				VM_ERROR("X_A_INIT array length exceeds slot capacity: %d", dim.i);
+			struct page *ap = alloc_page(ARRAY_PAGE, AIN_ARRAY_INT, dim.i > 0 ? dim.i * es : 0);
 			ap->array.struct_type = st;
 			ap->array.rank = 1;
-			ap->array.elem_slots = 2;
+			ap->array.elem_slots = es;
 			for (int i = 0; i < dim.i; i++) {
-				ap->values[i * 2].i = -1;
-				ap->values[i * 2 + 1].i = 0;
+				for (int j = 0; j < es; j++)
+					ap->values[i * es + j].i = -1;
+				ap->values[i * es + es - 1].i = option_element ? 1 : 0;
 			}
 			heap_set_page(slot, ap);
 		} else if (dim.i > 0) {
@@ -2809,6 +3032,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 			ap->array.rank = 1;
 			heap_set_page(slot, ap);
 		}
+		heap[slot].page->array.struct_refs = dt == AIN_ARRAY_STRUCT && struct_refs;
 		var[0].i = slot;
 		stack_push(slot);
 		break;
@@ -2838,6 +3062,8 @@ static void vm_execute(void)
 			VM_ERROR("Illegal instruction pointer: 0x%08lX", instr_ptr);
 		}
 		opcode = get_opcode(instr_ptr);
+		if (opcode != CALLHLL)
+			aref_temporary = -1;
 		opcode = execute_instruction(opcode);
 		instr_ptr += instructions[opcode].ip_inc;
 	}
@@ -2970,6 +3196,8 @@ int vm_execute_ain(struct ain *program)
 			struct page *ap = alloc_page(ARRAY_PAGE, dt, 0);
 			ap->array.struct_type = (elem && elem->struc >= 0) ? elem->struc : ain->globals[i].type.struc;
 			ap->array.rank = 1;
+			ap->array.struct_refs = dt == AIN_ARRAY_STRUCT
+				&& ain->globals[i].type.array_type->data == AIN_WRAP;
 			heap_set_page(aslot, ap);
 			heap[0].page->values[i].i = aslot;
 		} else {

@@ -143,6 +143,16 @@ int remove_utf8(const char *path)
 	return r;
 }
 
+bool replace_file_utf8(const char *src, const char *dst)
+{
+	wchar_t *from = utf8_to_wchar(src);
+	wchar_t *to = utf8_to_wchar(dst);
+	bool ok = from && to && MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING);
+	free(from);
+	free(to);
+	return ok;
+}
+
 int rmdir_utf8(const char *path)
 {
 	wchar_t *wpath = utf8_to_wchar(path);
@@ -247,6 +257,11 @@ char *realpath_utf8(const char *upath)
 int remove_utf8(const char *path)
 {
 	return remove(path);
+}
+
+bool replace_file_utf8(const char *src, const char *dst)
+{
+	return rename(src, dst) == 0;
 }
 
 int rmdir_utf8(const char *path)

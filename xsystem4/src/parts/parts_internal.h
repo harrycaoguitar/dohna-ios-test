@@ -87,7 +87,7 @@ struct sound_motion {
 struct parts_text_char {
 	Texture t;
 	char ch[4];
-	int advance;
+	float advance;
 	Point off;
 };
 
@@ -176,6 +176,10 @@ struct parts_numeral {
 	int show_comma;
 	int length;
 	int font_no;
+	bool render_font;
+	bool full_width;
+	bool zero_pad;
+	struct text_style ts;
 };
 
 struct parts_gauge {
@@ -183,6 +187,7 @@ struct parts_gauge {
 	Texture cg;
 	int cg_no;
 	float rate;
+	bool reverse;
 };
 
 // Serialized in save data. Do not reorder.
@@ -509,6 +514,8 @@ struct parts {
 	bool disable_input_process;
 	int sprite_deform;
 	int raw_component_type;
+	int leading_caption;
+	bool header_caption;
 	bool clickable;
 	bool pass_cursor;
 	bool pixel_decide;
@@ -530,6 +537,8 @@ struct parts {
 	int margin_bottom;
 	int margin_left;
 	int margin_right;
+	Rectangle clip_area;
+	bool clip_enabled;
 	struct parts_motion_list motion;
 	int controller_no;
 	struct string *user_component_name;
@@ -545,18 +554,20 @@ struct parts {
 // parts.c
 extern struct parts_list parts_list;
 
-// Controllers are identified by their position in the stack (0 = bottom). The
-// system overlay controller lives outside the stack.
+// Controller IDs stay stable when their position in the stack changes.
 #define PARTS_CONTROLLER_STACK_MAX 10000
 #define PARTS_CONTROLLER_SYSTEM_OVERLAY PARTS_CONTROLLER_STACK_MAX
 
 struct parts_controller_stack {
 	int nr_controllers;
-	int active;  // stack index or PARTS_CONTROLLER_SYSTEM_OVERLAY
+	int active;
+	int order[PARTS_CONTROLLER_STACK_MAX];
+	int index[PARTS_CONTROLLER_STACK_MAX]; // stack index + 1, zero if absent
 	bool saved_input[PARTS_CONTROLLER_STACK_MAX];
 };
 extern struct parts_controller_stack ctrl_stack;
 extern bool parts_multi_controller;
+bool parts_set_controller_order(int active, const int *order, int count);
 
 struct parts *parts_try_get(int parts_no);
 struct parts *parts_get(int parts_no);
@@ -594,6 +605,9 @@ extern int parts_nr_numeral_fonts;
 void parts_list_resort(struct parts *parts);
 void parts_component_dirty(struct parts *parts);
 void parts_recalculate_hitbox(struct parts *parts);
+bool parts_sprite_transform(struct parts *parts, struct parts_common *common, mat4 transform);
+void parts_world_transform(const struct parts *parts, mat4 transform);
+bool parts_get_clip_rect(const struct parts *parts, Rectangle *rect);
 bool parts_is_visible(struct parts *parts);
 void parts_sprite_reset(struct parts_sprite *sprite, enum parts_sprite_type type);
 bool parts_cg_set(struct parts *parts, struct parts_cg *cg, struct string *cg_name);
@@ -722,6 +736,7 @@ enum parts_message_type {
 	PARTS_MSG_KEY_UP         = 17,
 	PARTS_MSG_SCROLL         = 20,
 	PARTS_MSG_CHANGED        = 22,
+	PARTS_MSG_SELECTED       = 26,
 };
 
 void parts_msg_push(struct parts* parts, int type, const char *fmt, ...);

@@ -77,6 +77,7 @@ struct page {
 			int struct_type;
 			int rank;
 			int elem_slots;
+			bool struct_refs;
 		} array;
 	};
 	int nr_vars;

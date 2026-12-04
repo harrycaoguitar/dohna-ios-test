@@ -192,6 +192,14 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 
 static float ft_font_size_char(struct font_size *size, uint32_t code)
 {
+	if (config.proportional_text) {
+		struct font_ft *font = (struct font_ft *)size->font;
+		ft_font_set_size(font, size->size);
+		FT_UInt index = FT_Get_Char_Index(font->font, code);
+		FT_Fixed advance;
+		if (!FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance))
+			return advance / 65536.f;
+	}
 	return is_half_width(code) ? size->size / 2 : size->size;
 }
 

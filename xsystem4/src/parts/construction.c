@@ -358,7 +358,9 @@ void PE_add_construct_process(int parts_no, int state, const struct parts_cp_com
 		break;
 	case PARTS_CP_CMD_FILL_WITH_ALPHA:
 		PE_AddFillWithAlphaToPartsConstructionProcess(parts_no,
-				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b, cmd->a, state);
+				cmd->full_size ? 0 : cmd->dx, cmd->full_size ? 0 : cmd->dy,
+				cmd->full_size ? -1 : cmd->dw, cmd->full_size ? -1 : cmd->dh,
+				cmd->r, cmd->g, cmd->b, cmd->a, state);
 		break;
 	case PARTS_CP_CMD_DRAW_TEXT:
 		PE_AddDrawTextToPartsConstructionProcess(parts_no,
@@ -482,7 +484,9 @@ static bool build_fill_with_alpha(struct parts_construction_process *cproc, stru
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b, op->a);
+	int w = op->w < 0 ? cproc->common.texture.w : op->w;
+	int h = op->h < 0 ? cproc->common.texture.h : op->h;
+	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, w, h, op->r, op->g, op->b, op->a);
 	return true;
 }
 

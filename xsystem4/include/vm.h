@@ -113,7 +113,8 @@ void vm_call(int fno, int struct_page);
 int vm_time(void);
 void vm_sleep(int ms);
 
-void hll_call(int libno, int fno, int type_arg);
+void hll_call(int libno, int fno, int type_arg, int aref_temporary);
+void vm_copy_save_file(void);
 bool library_exists(int libno);
 bool library_function_exists(int libno, int fno);
 void init_libraries(void);
@@ -131,6 +132,7 @@ enum string_format_type {
 struct string *string_format(struct string *fmt, union vm_value arg, enum string_format_type type);
 
 void vm_stack_trace(void);
+struct string *vm_get_func_stack_name(int index);
 _Noreturn void _vm_error(const char *fmt, ...);
 _Noreturn void vm_exit(int code);
 _Noreturn void vm_reset(void);
@@ -180,6 +182,9 @@ uint32_t get_switch_address(int no, int val);
 uint32_t get_strswitch_address(int no, struct string *str);
 
 int vm_save_image(const char *key, const char *path);
+int vm_save_hll_image(const char *key, const char *path);
+void vm_hll_resume_save(void);
+void vm_hll_resume_load(void);
 void vm_load_image(const char *key, const char *path);
 struct page *vm_load_image_comments(const char *key, const char *path, int *success);
 int vm_write_image_comments(const char *key, const char *path, struct page *comments);

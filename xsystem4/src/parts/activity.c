@@ -23,6 +23,7 @@
 #include "system4/hashtable.h"
 #include "system4/little_endian.h"
 #include "system4/string.h"
+#include "system4/utfsjis.h"
 #include "system4/zlib.h"
 
 #include "asset_manager.h"
@@ -847,10 +848,133 @@ static float pactex_list_float(struct ex_list *l, uint32_t idx, float dflt)
 	return dflt;
 }
 
+static uint32_t pactex_field(struct ex_tree *tree, const char *name)
+{
+	struct ex_tree *child = ex_tree_get_child(tree, name);
+	return child ? (uint32_t)(child - tree->children) : UINT32_MAX;
+}
+
+static void pactex_apply_construction(int no, struct ex_tree *tree, int state)
+{
+	struct ex_list *surface = pactex_leaf_list(tree, 1);
+	struct ex_tree *steps = &tree->children[2];
+	PE_SetComponentType(no, 26, state);
+	int w = 0, h = 0;
+	for (uint32_t i = 0; i < steps->nr_children; i++) {
+		struct ex_tree *step = &steps->children[i];
+		// Pactex stores named fields, and the same release emits several
+		// different orders for these construction records.
+#define FIELD(name) pactex_field(step, name)
+		int command = pactex_leaf_int(step, FIELD("\xa5\xb3\xa5\xde\xa5\xf3\xa5\xc9"), -1);
+		if (command < PARTS_CP_CMD_CREATE || command > PARTS_CP_CMD_GRAY_FILTER)
+			continue;
+#define FONT "\xa5\xd5\xa5\xa9\xa5\xf3\xa5\xc8"
+#define EDGE "\xbf\x46\xc8\xa1\xa4\xea"
+		struct ex_list *src = pactex_leaf_list(step, FIELD("\xd4\xaa\xbe\xd8\xd0\xce"));
+		struct ex_list *dst = pactex_leaf_list(step, FIELD("\xcf\xc8\xbe\xd8\xd0\xce"));
+		struct ex_list *color = pactex_leaf_list(step, FIELD("\xc9\xab\xa3\xb1"));
+		struct ex_list *font_color = pactex_leaf_list(step, FIELD(FONT "\xc9\xab"));
+		struct ex_list *edge_color = pactex_leaf_list(step, FIELD(FONT EDGE "\xc9\xab"));
+		uint32_t char_space = FIELD("\xd7\xd6\xe9\x67\xb8\xf4");
+		if (char_space == UINT32_MAX)
+			char_space = FIELD("\xce\xc4\xd7\xd6\xe9\x67\xb8\xf4");
+		struct parts_cp_command cmd = {
+			.type = command,
+			.interp_type = pactex_leaf_int(step, FIELD("\xd1\x61\xe9\x67\xa5\xbf\xa5\xa4\xa5\xd7"), 0),
+			.sx = pactex_list_int(src, 0, 0), .sy = pactex_list_int(src, 1, 0),
+			.sw = pactex_list_int(src, 2, 0), .sh = pactex_list_int(src, 3, 0),
+			.dx = pactex_list_int(dst, 0, 0), .dy = pactex_list_int(dst, 1, 0),
+			.dw = pactex_list_int(dst, 4, 0), .dh = pactex_list_int(dst, 5, 0),
+			.r = pactex_list_int(color, 0, 0), .g = pactex_list_int(color, 1, 0),
+			.b = pactex_list_int(color, 2, 0), .a = pactex_list_int(color, 3, 255),
+			.char_space = pactex_leaf_int(step, char_space, 0),
+			.line_space = pactex_leaf_int(step, FIELD("\xd0\xd0\xe9\x67\xb8\xf4"), 0),
+			.font_type = pactex_leaf_int(step, FIELD(FONT "\xa5\xbf\xa5\xa4\xa5\xd7"), 0),
+			.font_size = pactex_leaf_int(step, FIELD(FONT "\xa5\xb5\xa5\xa4\xa5\xba"), 0),
+			.font_r = pactex_list_int(font_color, 0, 0), .font_g = pactex_list_int(font_color, 1, 0),
+			.font_b = pactex_list_int(font_color, 2, 0),
+			.bold_weight = pactex_leaf_float(step, FIELD(FONT "\xcc\xab\xa4\xb5"), 0),
+			.edge_weight = pactex_leaf_float(step, FIELD(FONT EDGE), 0),
+			.edge_r = pactex_list_int(edge_color, 0, 0), .edge_g = pactex_list_int(edge_color, 1, 0),
+			.edge_b = pactex_list_int(edge_color, 2, 0),
+			.text = pactex_leaf_str(step, FIELD("\xce\xc4\xb1\xbe")),
+			.cg_name = pactex_leaf_str(step, FIELD("\xa3\xc3\xa3\xc7\xc3\xfb")),
+			.full_size = pactex_leaf_int(step, FIELD("\xc8\xab\xcc\xe5"), 0),
+		};
+#undef EDGE
+#undef FONT
+#undef FIELD
+		if (cmd.type == PARTS_CP_CMD_CREATE || cmd.type == PARTS_CP_CMD_CREATE_PIXEL_ONLY) {
+			w = cmd.dw;
+			h = cmd.dh;
+		} else if (cmd.full_size && w > 0 && h > 0) {
+			cmd.dx = cmd.dy = 0;
+			cmd.dw = w;
+			cmd.dh = h;
+		}
+		if ((cmd.type == PARTS_CP_CMD_CREATE_CG ||
+				(cmd.type >= PARTS_CP_CMD_CUT_CG_BLEND && cmd.type <= PARTS_CP_CMD_CUT_CG_SCALE_COPY))
+				&& (!cmd.cg_name || !cmd.cg_name->size))
+			continue;
+		if ((cmd.type == PARTS_CP_CMD_DRAW_TEXT || cmd.type == PARTS_CP_CMD_COPY_TEXT) &&
+				(!cmd.text || !cmd.text->size))
+			continue;
+		PE_add_construct_process(no, state, &cmd);
+	}
+	if (steps->nr_children)
+		PE_BuildPartsConstructionProcess(no, state);
+	int sw = pactex_list_int(surface, 2, 0);
+	int sh = pactex_list_int(surface, 3, 0);
+	if (sw > 0 && sh > 0)
+		activity_set_surface(parts_get(no), state - 1, (SDL_Rect){
+			pactex_list_int(surface, 0, 0), pactex_list_int(surface, 1, 0), sw, sh
+		});
+}
+
 static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state)
 {
 	if (!st_tree || st_tree->is_leaf || st_tree->nr_children == 0)
 		return;
+	// The construction sprite can be empty: scripts still use its type to
+	// locate the destination where they will compose a character.
+	struct string *type = pactex_leaf_str(st_tree, 0);
+	if (st_tree->nr_children == 3 && !st_tree->children[2].is_leaf && type &&
+			!strcmp(type->text, "\x98\x8b\xba\x42\xb2\xbf\xbc\xfe")) { // 構築部件
+		pactex_apply_construction(no, st_tree, state);
+		return;
+	}
+	if (st_tree->nr_children == 6 && type) {
+		bool horizontal = !strcmp(type->text, "\xba\xe1\xa5\xb2\xa9\x60\xa5\xb8\xb2\xbf\xbc\xfe");
+		bool vertical = !strcmp(type->text, "\xca\xfa\xa5\xb2\xa9\x60\xa5\xb8\xb2\xbf\xbc\xfe")
+			|| !strcmp(type->text, "\xbf\x6b\xa5\xb2\xa9\x60\xa5\xb8\xb2\xbf\xbc\xfe");
+		if (horizontal || vertical) {
+			PE_SetComponentType(no, horizontal ? 22 : 23, state);
+			struct parts *p = parts_get(no);
+			struct parts_gauge *g = horizontal ? parts_get_hgauge(p, state - 1) : parts_get_vgauge(p, state - 1);
+			struct string *cg = pactex_leaf_str(st_tree, 1);
+			struct ex_list *surface = pactex_leaf_list(st_tree, 2);
+			if (!cg) {
+				cg = pactex_leaf_str(st_tree, 2);
+				surface = pactex_leaf_list(st_tree, 1);
+			}
+			g->reverse = !!pactex_leaf_int(st_tree, 5, 0);
+			if (cg && cg->size && parts_gauge_set_cg(p, g, cg)) {
+				float denominator = pactex_leaf_float(st_tree, 3, 1);
+				float rate = denominator ? pactex_leaf_float(st_tree, 4, 0) / denominator : 0;
+				if (horizontal)
+					parts_hgauge_set_rate(p, g, rate);
+				else
+					parts_vgauge_set_rate(p, g, rate);
+			}
+			int w = pactex_list_int(surface, 2, 0);
+			int h = pactex_list_int(surface, 3, 0);
+			if (w > 0 && h > 0)
+				activity_set_surface(p, state - 1, (SDL_Rect){
+					pactex_list_int(surface, 0, 0), pactex_list_int(surface, 1, 0), w, h
+				});
+			return;
+		}
+	}
 	// Check by child structure (encoding-independent!)
 	// Rect sprite: 7 children (type, rect_mode, tl, tr, bl, br, surface_area)
 	if (st_tree->nr_children == 7) {
@@ -875,17 +999,26 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 		}
 		return;
 	}
-	// CGDetection sprite (ＣＧ当たり判定): 2-3 children ([0]=type(STR), plus cg_name(STR))
-	if (st_tree->nr_children == 2 || st_tree->nr_children == 3) {
-		struct string *cg_name = pactex_leaf_str(st_tree, 1);
-		if (!cg_name && st_tree->nr_children == 3)
-			cg_name = pactex_leaf_str(st_tree, 2);
-		if (cg_name) {
-			PE_SetComponentType(no, 27, state);
-			if (cg_name->size > 0)
-				PE_SetPartsCG(no, cg_name, 0, state);
-			return;
+	// CG detector records can also have four fields, just like drawable CGs.
+	if (type && !strcmp(type->text, "\xa3\xc3\xa3\xc7\xc5\xd0\xb6\xa8\xb2\xbf\xbc\xfe")) {
+		struct string *cg_name = NULL;
+		struct ex_list *surface = NULL;
+		for (uint32_t k = 1; k < st_tree->nr_children; k++) {
+			if (pactex_leaf_str(st_tree, k))
+				cg_name = pactex_leaf_str(st_tree, k);
+			else if (pactex_leaf_list(st_tree, k))
+				surface = pactex_leaf_list(st_tree, k);
 		}
+		PE_SetComponentType(no, 27, state);
+		PE_SetPartsCGDetectionSize(no, cg_name, state);
+		int w = pactex_list_int(surface, 2, 0);
+		int h = pactex_list_int(surface, 3, 0);
+		if (w > 0 && h > 0) {
+			struct parts *p = parts_get(no);
+			parts_set_surface_area(p, &p->sprites[state - 1].common,
+				pactex_list_int(surface, 0, 0), pactex_list_int(surface, 1, 0), w, h);
+		}
+		return;
 	}
 	// CG sprite: 4 children in any order — [0]=type(STR), plus cg_name(STR), deform(INT), surface_area(LIST[4])
 	if (st_tree->nr_children == 4) {
@@ -970,8 +1103,11 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 					pactex_list_int(ec, 2, 0), 255
 				};
 			}
-			t->ts.font_spacing = pactex_leaf_int(style, color_field == 4 ? 0 : color_field + 4, 0);
-			t->line_space = pactex_leaf_int(style, color_field == 2 ? 7 : color_field - 3, 12);
+			// Spacing fields may also be swapped within the same style order.
+			t->ts.font_spacing = pactex_leaf_int(style,
+				pactex_field(style, "\xd7\xd6\xe9\x67\xb8\xf4"), 0);
+			t->line_space = pactex_leaf_int(style,
+				pactex_field(style, "\xd0\xd0\xe9\x67\xb8\xf4"), 12);
 			if (sa) {
 				int sw = pactex_list_int(sa, 2, 0);
 				int sh = pactex_list_int(sa, 3, 0);
@@ -983,19 +1119,48 @@ static void pactex_apply_sprite_state(int no, struct ex_tree *st_tree, int state
 			return;
 		}
 	}
-	// Numeral sprite (数字部件): 8-20 children without style subtree
-	if (st_tree->nr_children >= 8 && st_tree->nr_children <= 20) {
-		struct string *cg_name = NULL;
-		for (uint32_t k = 1; k < st_tree->nr_children; k++) {
-			if (st_tree->children[k].is_leaf && st_tree->children[k].leaf.value.type == EX_STRING &&
-			    st_tree->children[k].leaf.value.s && st_tree->children[k].leaf.value.s->size > 0) {
-				cg_name = st_tree->children[k].leaf.value.s;
-				break;
-			}
-		}
+	if (type && !strcmp(type->text, "\xca\xfd\xd7\xd6\xb2\xbf\xbc\xfe")) { // 数字部件
+		struct string *cg_name = pactex_leaf_str(st_tree, pactex_field(st_tree, "\xa3\xc3\xa3\xc7\xc3\xfb"));
 		PE_SetComponentType(no, 24, state);
-		if (cg_name)
+		struct parts *part = parts_get(no);
+		struct parts_numeral *num = parts_get_numeral(part, state - 1);
+		int mode = pactex_leaf_int(st_tree, pactex_field(st_tree, "\xb1\xed\xca\xbe\xa5\xbf\xa5\xa4\xa5\xd7"), 0);
+		if (mode == 2) {
+#define FIELD(name) pactex_field(st_tree, name)
+#define FONT "\xa5\xd5\xa5\xa9\xa5\xf3\xa5\xc8"
+#define EDGE "\xbf\x46\xc8\xa1\xa4\xea"
+			num->render_font = true;
+			num->ts = (struct text_style){
+				.face = pactex_leaf_int(st_tree, FIELD(FONT "\xa5\xbf\xa5\xa4\xa5\xd7"), 0),
+				.size = max(1, pactex_leaf_int(st_tree, FIELD(FONT "\xa5\xb5\xa5\xa4\xa5\xba"), 16)),
+				.scale_x = 1, .space_scale_x = 1,
+				.bold_width = max(0, pactex_leaf_float(st_tree, FIELD(FONT "\xcc\xab\xa4\xb5"), 0)),
+			};
+			struct ex_list *color = pactex_leaf_list(st_tree, FIELD(FONT "\xc9\xab"));
+			struct ex_list *edge = pactex_leaf_list(st_tree, FIELD(FONT EDGE "\xc9\xab"));
+			num->ts.color = (SDL_Color){ pactex_list_int(color, 0, 255),
+				pactex_list_int(color, 1, 255), pactex_list_int(color, 2, 255), 255 };
+			num->ts.edge_color = (SDL_Color){ pactex_list_int(edge, 0, 0),
+				pactex_list_int(edge, 1, 0), pactex_list_int(edge, 2, 0), 255 };
+			text_style_set_edge_width(&num->ts, max(0, pactex_leaf_float(st_tree, FIELD(FONT EDGE), 0)));
+			num->space = pactex_leaf_int(st_tree, FIELD("\xd7\xd6\xe9\x67\xb8\xf4"), 0);
+			num->show_comma = !!pactex_leaf_int(st_tree, FIELD("\xa5\xb3\xa5\xf3\xa5\xde\xb1\xed\xca\xbe"), 0);
+			num->full_width = !!pactex_leaf_int(st_tree, FIELD("\xc8\xab\xbd\xc7"), 0);
+			num->length = pactex_leaf_int(st_tree, FIELD("\xe8\xec\xca\xfd"), 1);
+			num->zero_pad = !!pactex_leaf_int(st_tree, FIELD("\xa5\xbc\xa5\xed\xa5\xd1\xa5\xc7\xa5\xa3\xa5\xf3\xa5\xb0"), 0);
+			struct ex_list *area = pactex_leaf_list(st_tree, FIELD("\xa5\xb5\xa9\x60\xa5\xd5\xa5\xa7\xa5\xa4\xa5\xb9\xa5\xa8\xa5\xea\xa5\xa2"));
+			if (area)
+				parts_set_surface_area(part, &num->common,
+					pactex_list_int(area, 0, 0), pactex_list_int(area, 1, 0),
+					pactex_list_int(area, 2, 0), pactex_list_int(area, 3, 0));
+			parts_numeral_set_number(part, num,
+				pactex_leaf_int(st_tree, FIELD("\xca\xfd\xd6\xb5"), 0));
+#undef EDGE
+#undef FONT
+#undef FIELD
+		} else if (cg_name && cg_name->size) {
 			PE_SetNumeralCG(no, cg_name, state);
+		}
 		return;
 	}
 	// Flat sprite: [0]=type(str), [1]=flat_name(STR) or [2]=flat_name(STR)
@@ -1070,6 +1235,14 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 		PE_SetPartsRotateX(no, pactex_list_float(rot, 0, 0.0f));
 		PE_SetPartsRotateY(no, pactex_list_float(rot, 1, 0.0f));
 		PE_SetPartsRotateZ(no, pactex_list_float(rot, 2, 0.0f));
+	}
+	struct ex_list *clip = pactex_leaf_list(node, 17);
+	if (clip) {
+		p->clip_enabled = !!pactex_list_int(clip, 0, 0);
+		p->clip_area = (Rectangle){
+			pactex_list_int(clip, 1, 0), pactex_list_int(clip, 2, 0),
+			pactex_list_int(clip, 3, 0), pactex_list_int(clip, 4, 0),
+		};
 	}
 	struct ex_list *margin = pactex_leaf_list(node, 18);
 	if (margin)
@@ -1171,40 +1344,44 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 					pactex_list_int(pad, 2, 0), pactex_list_int(pad, 3, 0));
 			} else if (c->nr_children == 16 || (c->nr_children == 22 &&
 			           !strcmp(type, "\xbc\xec\xb2\xe9\xa5\xdc\xa5\xc3\xa5\xaf\xa5\xb9"))) {
-				// ボタン (Button) — supports both Pactex child orders:
+				// Buttons are serialized in three field orders:
 				// Layout A (c[1]==EX_STRING): [1]=cg, [2]=sz, [3]=en, [4]=col, [5]=face, [6]=fsize,
 				//   [7]=fcol, [8]=bold, [9]=edge, [10]=ecol, [11]=flat, [12]=txt, [13]=align, [14]=fspace, [15]=lspace
 				// Layout B (c[1]==EX_INT): [1]=fspace, [2]=lspace, [3]=face, [4]=fsize, [5]=fcol,
 				//   [6]=bold, [7]=edge, [8]=ecol, [9]=txt, [10]=cg, [11]=align, [12]=sz, [13]=en, [14]=col, [15]=flat
+				// Layout C (c[1]==EX_LIST): size, enabled, button color,
+				//   font properties, then the CG/Flat names and label.
 				bool layout_b = (c->children[1].is_leaf && c->children[1].leaf.value.type == EX_INT);
+				bool layout_c = pactex_leaf_list(c, 1) != NULL;
 				bool checkbox = c->nr_children == 22;
 				struct parts_checkbox *cb = checkbox ? parts_get_checkbox(p) : NULL;
 				struct parts_button *button = checkbox ? NULL : parts_get_button(p);
 				struct parts_button_style *s = checkbox ? &cb->style : &button->style;
-				struct string *cg = pactex_leaf_str(c, layout_b ? 10 : 1);
-				struct ex_list *sz = pactex_leaf_list(c, layout_b ? 12 : 2);
-				struct ex_list *col = pactex_leaf_list(c, checkbox ? 13 : layout_b ? 14 : 4);
-				struct ex_list *fcol = pactex_leaf_list(c, layout_b ? 5 : 7);
-				struct ex_list *ecol = pactex_leaf_list(c, layout_b ? 8 : 10);
-				struct string *flat = pactex_leaf_str(c, checkbox ? 14 : layout_b ? 15 : 11);
-				struct string *txt = pactex_leaf_str(c, layout_b ? 9 : 12);
+				struct string *cg = pactex_leaf_str(c, layout_b ? 10 : layout_c ? (checkbox ? 2 : 10) : 1);
+				struct ex_list *sz = pactex_leaf_list(c, layout_b ? 12 : layout_c ? 1 : 2);
+				struct ex_list *col = pactex_leaf_list(c, checkbox && layout_c ? 14 : checkbox ? 13 : layout_b ? 14 : 4 - layout_c);
+				int font = layout_b ? 3 : layout_c && !checkbox ? 4 : 5;
+				struct ex_list *fcol = pactex_leaf_list(c, font + 2);
+				struct ex_list *ecol = pactex_leaf_list(c, font + 5);
+				struct string *flat = pactex_leaf_str(c, checkbox && layout_c ? 17 : checkbox ? 14 : layout_b ? 15 : 11);
+				struct string *txt = pactex_leaf_str(c, layout_b ? 9 : checkbox && layout_c ? 4 : 12);
 				if (sz) {
 					s->w = pactex_list_int(sz, 0, 100);
 					s->h = pactex_list_int(sz, 1, 40);
 				}
 				if (checkbox) {
-					cb->checked = !!pactex_leaf_int(c, 16, 0);
-					cb->button_mode = !!pactex_leaf_int(c, 21, 0);
+					cb->checked = !!pactex_leaf_int(c, layout_c ? 13 : 16, 0);
+					cb->button_mode = !!pactex_leaf_int(c, layout_c ? 20 : 21, 0);
 				} else {
-					button->enabled = !!pactex_leaf_int(c, layout_b ? 13 : 3, 1);
+					button->enabled = !!pactex_leaf_int(c, layout_b ? 13 : 3 - layout_c, 1);
 				}
 				if (col) {
 					s->r = pactex_list_int(col, 0, 200);
 					s->g = pactex_list_int(col, 1, 200);
 					s->b = pactex_list_int(col, 2, 200);
 				}
-				s->font.face = pactex_leaf_int(c, layout_b ? 3 : 5, 0);
-				s->font.size = pactex_leaf_int(c, layout_b ? 4 : 6, 32);
+				s->font.face = pactex_leaf_int(c, font, 0);
+				s->font.size = pactex_leaf_int(c, font + 1, 32);
 				if (fcol) {
 					s->font.color = (SDL_Color){
 						pactex_list_int(fcol, 0, 255),
@@ -1212,8 +1389,8 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 						pactex_list_int(fcol, 2, 255), 255
 					};
 				}
-				s->font.bold_width = pactex_leaf_float(c, layout_b ? 6 : 8, 0.0f);
-				text_style_set_edge_width(&s->font, pactex_leaf_float(c, layout_b ? 7 : 9, 0.0f));
+				s->font.bold_width = pactex_leaf_float(c, font + 3, 0.0f);
+				text_style_set_edge_width(&s->font, pactex_leaf_float(c, font + 4, 0.0f));
 				if (ecol) {
 					s->font.edge_color = (SDL_Color){
 						pactex_list_int(ecol, 0, 0),
@@ -1227,9 +1404,9 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 				s->flat_name = flat ? string_ref(flat) : string_ref(&EMPTY_STRING);
 				free_string(s->text);
 				s->text = txt ? string_ref(txt) : string_ref(&EMPTY_STRING);
-				s->text_align = pactex_leaf_int(c, layout_b ? 11 : 13, 5);
-				s->font.font_spacing = pactex_leaf_int(c, layout_b ? 1 : 14, 0);
-				s->line_space = pactex_leaf_int(c, layout_b ? 2 : 15, 12);
+				s->text_align = pactex_leaf_int(c, layout_b ? 11 : checkbox && layout_c ? 3 : 13, 5);
+				s->font.font_spacing = pactex_leaf_int(c, layout_b ? 1 : checkbox && layout_c ? 21 : 14, 0);
+				s->line_space = pactex_leaf_int(c, layout_b ? 2 : checkbox && layout_c ? 11 : 15, 12);
 				if (checkbox)
 					parts_checkbox_rebuild(p);
 				else
@@ -1432,6 +1609,70 @@ bool PE_activity_is_exist_file(struct string *filename)
 	return false;
 }
 
+static void pactex_hide_preview_parts(struct activity *a, const char *path)
+{
+	const char *base = path;
+	for (const char *p = path; *p; p++) {
+		if (*p == '/' || *p == '\\')
+			base = p + 1;
+	}
+	size_t len = strlen(base);
+	if (len >= 7 && !strcmp(base + len - 7, ".pactex"))
+		len -= 7;
+
+	if (len == sizeof("ShadowButton") - 1 && !memcmp(base, "ShadowButton", len)) {
+		int number = activity_part_number(a, "Shadow");
+		struct parts *part = number > 0 ? parts_try_get(number) : NULL;
+		// The separate construction mock-up contains a literal sample label
+		// and otherwise covers the live button's detector.
+		if (part && part->sprites[0].type == PARTS_SPRITE_CONSTRUCTION_PROCESS)
+			PE_SetShow(number, false);
+		return;
+	}
+
+	if (len == sizeof("SceneHome") - 1 && !memcmp(base, "SceneHome", len)) {
+		int number = activity_part_number(a, "NumDay");
+		int sample = activity_part_number(a, "TextDay");
+		struct parts *num = number > 0 ? parts_try_get(number) : NULL;
+		struct parts *text = sample > 0 ? parts_try_get(sample) : NULL;
+		// The separate text mock-up overlaps the live date counter.
+		if (num && text && num->parent == text->parent &&
+				num->sprites[0].type == PARTS_SPRITE_NUMERAL &&
+				num->sprites[0].num.render_font) {
+			struct string *value = PE_GetText(sample, 1);
+			if (!strcmp(value->text, "123"))
+				PE_SetShow(sample, false);
+			free_string(value);
+		}
+		return;
+	}
+
+	static const char *const battle_templates[] = {
+		"BattlePlayerParamViewEnemy", "BattlePlayerParamViewLastBoss",
+		"BattlePlayerParamViewPlayer",
+	};
+	bool battle = false;
+	for (size_t i = 0; i < sizeof(battle_templates) / sizeof(*battle_templates); i++) {
+		if (strlen(battle_templates[i]) == len && !memcmp(base, battle_templates[i], len))
+			battle = true;
+	}
+	if (!battle)
+		return;
+
+	// These parameter panels ship with the same sample character as a
+	// translucent mock-up. The actual actors are separate components.
+	static const char sample[] = "\xe7\xb2\xc7\x89\xe7\xb2\xc7\x89\xa3\xaf\xb4\xfd\xbb\xfa\xa3\xaf\xa3\xb0\xa3\xb1";
+	for (int i = 0; i < a->nr_parts; i++) {
+		struct parts *part = parts_try_get(a->parts[i].number);
+		if (!part || part->local.alpha != 128)
+			continue;
+		struct parts_sprite *sprite = &part->sprites[PARTS_STATE_DEFAULT];
+		if (sprite->type == PARTS_SPRITE_CG && sprite->cg.name &&
+				!strcmp(sprite->cg.name->text, sample))
+			PE_SetShow(part->no, false);
+	}
+}
+
 bool PE_activity_read_file(struct string *name, struct string *filename)
 {
 	if (activity_get(name->text))
@@ -1443,6 +1684,20 @@ bool PE_activity_read_file(struct string *name, struct string *filename)
 	archive_free_data(data);
 	if (!a)
 		return false;
+	if (use_gbk && a->ex)
+		pactex_hide_preview_parts(a, filename->text);
+	static const char header[] = "Scene/00_Component/Common/Header/Header";
+	if (use_gbk && a->ex && !strncmp(name->text, header, sizeof(header) - 1)
+			&& (name->text[sizeof(header) - 1] == '\0' || name->text[sizeof(header) - 1] == ':')) {
+		int lead = activity_part_number(a, "Caption1");
+		int trailing = activity_part_number(a, "Caption2");
+		struct parts *caption = trailing > 0 ? parts_try_get(trailing) : NULL;
+		struct parts *first = lead > 0 ? parts_try_get(lead) : NULL;
+		if (caption && first) {
+			first->header_caption = caption->header_caption = true;
+			caption->leading_caption = lead;
+		}
+	}
 	if (!activities)
 		activities = ht_create(32);
 	ht_put(activities, name->text, NULL)->value = a;

@@ -101,19 +101,40 @@ void PE_PopMessage(void)
 	free(msg);
 }
 
+// System 4.3 inserted new events between the old event groups. Only the
+// first five events are obtained by subtracting one from the old IDs.
+static int parts_v14_message_type(enum parts_message_type type)
+{
+	switch (type) {
+	case PARTS_MSG_MOUSE_ENTER: return 0;
+	case PARTS_MSG_MOUSE_MOVE: return 1;
+	case PARTS_MSG_MOUSE_LEAVE: return 2;
+	case PARTS_MSG_MOUSE_WHEEL: return 3;
+	case PARTS_MSG_MOUSE_CLICK: return 4;
+	case PARTS_MSG_MOUSE_ON: return 6;
+	case PARTS_MSG_DRAG_BEGIN: return 7;
+	case PARTS_MSG_DRAGGING: return 8;
+	case PARTS_MSG_DRAG_END: return 10;
+	case PARTS_MSG_DROP_ENTER: return 11;
+	case PARTS_MSG_DROP_ON: return 12;
+	case PARTS_MSG_DROPPED: return 13;
+	case PARTS_MSG_DROP_LEAVE: return 14;
+	case PARTS_MSG_KEY_TRIGGER: return 15;
+	case PARTS_MSG_KEY_DOWN: return 16;
+	case PARTS_MSG_KEY_UP: return 18;
+	case PARTS_MSG_SCROLL: return 21;
+	case PARTS_MSG_SELECTED: return 25;
+	case PARTS_MSG_CHANGED: return 26;
+	}
+	return -1;
+}
+
 int PE_GetMessageType(void)
 {
 	struct parts_message *msg = STAILQ_FIRST(&msg_queue);
-	if (msg) {
-		int t = msg->type;
-		if (AIN_VERSION_GTE(ain, 14, 0)) {
-			// System 4.3 0-based enum (5=MouseDoubleClick, 6=MouseOnCursor)
-			if (t == PARTS_MSG_MOUSE_ON) t = 6;
-			else t = t - 1;
-		}
-		return t;
-	}
-	return AIN_VERSION_GTE(ain, 14, 0) ? -1 : 0;
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		return msg ? parts_v14_message_type(msg->type) : -1;
+	return msg ? msg->type : 0;
 }
 
 int PE_GetMessagePartsNumber(void)

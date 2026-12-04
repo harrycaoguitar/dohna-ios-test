@@ -21,10 +21,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <unistd.h>
 #include "cJSON.h"
 
 #include "system4.h"
 #include "system4/file.h"
+#include "system4/instructions.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 
@@ -169,9 +171,11 @@ static struct rsave_heap_frame *frame_page_to_rsave(struct page *page, int slot)
 		struct ain_function *f = &ain->functions[page->index];
 		o->tag = RSAVE_LOCALS;
 		o->func.name = strdup(f->name);
+		o->func.id = page->index;
 		assert(page->nr_vars == f->nr_vars);
 		vars = f->vars;
 		o->struct_ptr = page->local.struct_ptr;
+		o->env_slot = page->local.env_slot;
 	}
 	o->nr_types = page->nr_vars;
 	o->types = xcalloc(o->nr_types, sizeof(int32_t));
@@ -218,6 +222,8 @@ static struct rsave_heap_array *array_page_to_rsave(struct page *page, int slot)
 		o->struct_type.name = strdup("");
 	o->root_rank = page->array.rank;  // FIXME: this is incorrect for subarrays
 	o->is_not_empty = page->nr_vars ? 1 : 0;
+	o->elem_slots = page->array.elem_slots;
+	o->struct_refs = page->array.struct_refs;
 	o->nr_slots = page->nr_vars;
 	for (int i = 0; i < o->nr_slots; i++)
 		o->slots[i] = page->values[i].i;
@@ -287,9 +293,14 @@ static void *heap_item_to_rsave(int i)
 
 static void save_heap_to_rsave(struct rsave *rs)
 {
-	rs->nr_heap_objs = heap_size;
-	rs->heap = xcalloc(heap_size, sizeof(void*));
-	for (size_t i = 0; i < heap_size; i++) {
+	size_t count = heap_size;
+	if (rs->version == RSAVE_XSYS4_AIN14_VERSION) {
+		while (count > 0 && !heap[count - 1].ref)
+			count--;
+	}
+	rs->nr_heap_objs = count;
+	rs->heap = xcalloc(count, sizeof(void*));
+	for (size_t i = 0; i < count; i++) {
 		rs->heap[i] = heap_item_to_rsave(i);
 	}
 }
@@ -323,18 +334,20 @@ static void save_call_stack_to_rsave(struct rsave *rs)
 		}
 		rs->return_records[i + 1].caller_func = strdup(func->name);
 		rs->return_records[i + 1].crc = func->crc;
+		rs->return_records[i + 1].func_id = call->fno;
 		prev_func = func;
 	}
 	rs->ip = rs->return_records[call_stack_ptr];
-	rs->ip.return_addr = instr_ptr + 6;
-	rs->ip.local_addr = instr_ptr - prev_func->address + 6;
+	int width = rs->version == RSAVE_XSYS4_AIN14_VERSION ? instruction_width(CALLHLL) : 6;
+	rs->ip.return_addr = instr_ptr + width;
+	rs->ip.local_addr = instr_ptr - prev_func->address + width;
 }
 
 static void save_stack_to_rsave(struct rsave *rs)
 {
 	// For compatibility with the AliceSoft's implementation, exclude two values
 	// (the SYS_RESUME_SAVE arguments) at the top of the stack.
-	rs->stack_size = stack_ptr - 2;
+	rs->stack_size = stack_ptr - (rs->version == RSAVE_XSYS4_AIN14_VERSION ? 0 : 2);
 
 	rs->stack = xcalloc(rs->stack_size, sizeof(int32_t));
 	for (int i = 0; i < rs->stack_size; i++) {
@@ -365,9 +378,11 @@ static struct rsave *make_rsave(const char *key)
 	return save;
 }
 
-static struct rsave *vm_image_to_rsave(const char *key)
+static struct rsave *vm_image_to_rsave(const char *key, bool hll)
 {
 	struct rsave *save = make_rsave(key);
+	if (hll)
+		save->version = RSAVE_XSYS4_AIN14_VERSION;
 	save->next_seq = heap_next_seq;
 	save_heap_to_rsave(save);
 	save_call_stack_to_rsave(save);
@@ -376,29 +391,43 @@ static struct rsave *vm_image_to_rsave(const char *key)
 	return save;
 }
 
-static int save_rsave_image(const char *key, const char *path)
+static int save_rsave_image(const char *key, const char *path, bool hll)
 {
-	struct rsave *save = vm_image_to_rsave(key);
-	if (!save)
-		return 0;
 	char *full_path = savedir_path(path);
-	FILE *fp = file_open_utf8(full_path, "wb");
+	if (hll)
+		mkdir_p(path_dirname(full_path));
+	size_t temp_len = strlen(full_path) + 32;
+	char *temp_path = xmalloc(temp_len);
+	snprintf(temp_path, temp_len, "%s.%ld.tmp", full_path, (long)getpid());
+	FILE *fp = file_open_utf8(temp_path, "wb");
 	if (!fp) {
 		WARNING("Failed to open save file %s: %s", display_utf0(full_path), strerror(errno));
+		free(temp_path);
 		free(full_path);
-		rsave_free(save);
 		return 0;
 	}
-	free(full_path);
+	struct rsave *save = vm_image_to_rsave(key, hll);
 
 	bool encrypt = true;
 	int compression_level = 1;
 	enum savefile_error error = rsave_write(save, fp, encrypt, compression_level);
 	if (error != SAVEFILE_SUCCESS)
 		WARNING("Failed to write save file: %s", savefile_strerror(error));
-	fclose(fp);
+	bool closed = fclose(fp) == 0;
 	rsave_free(save);
-	return 1;
+	bool ok = error == SAVEFILE_SUCCESS && closed && replace_file_utf8(temp_path, full_path);
+	if (!ok) {
+		WARNING("Could not complete save file %s", display_utf0(full_path));
+		remove_utf8(temp_path);
+	}
+	free(temp_path);
+	free(full_path);
+	return ok;
+}
+
+int vm_save_hll_image(const char *key, const char *path)
+{
+	return save_rsave_image(key, path, true);
 }
 
 static int save_json_image(const char *key, const char *path)
@@ -413,7 +442,7 @@ int vm_save_image(const char *key, const char *path)
 {
 	switch (config.save_format) {
 	case SAVE_FORMAT_RSM:
-		return save_rsave_image(key, path);
+		return save_rsave_image(key, path, false);
 	case SAVE_FORMAT_JSON:
 		return save_json_image(key, path);
 	}
@@ -581,7 +610,7 @@ static int resolve_struct_symbol(struct rsave_symbol *sym)
 	return ain_get_struct(ain, sym->name);
 }
 
-static void load_rsave_frame(int slot, struct rsave_heap_frame *f)
+static void load_rsave_frame(int slot, struct rsave_heap_frame *f, int version)
 {
 	struct page *page;
 	int nr_vars;
@@ -591,11 +620,17 @@ static void load_rsave_frame(int slot, struct rsave_heap_frame *f)
 		nr_vars = ain->nr_globals;
 		vars = ain->globals;
 	} else {
-		int func = resolve_func_symbol(&f->func);
+		bool extended = version == RSAVE_XSYS4_AIN14_VERSION;
+		int func = extended ? f->func.id : resolve_func_symbol(&f->func);
+		if (func < 0 || func >= ain->nr_functions ||
+				(extended && strcmp(ain->functions[func].name, f->func.name)))
+			invalid_save_data("invalid function in saved frame");
 		page = alloc_page(LOCAL_PAGE, func, f->nr_slots);
 		nr_vars = ain->functions[func].nr_vars;
 		vars = ain->functions[func].vars;
 		page->local.struct_ptr = f->struct_ptr;
+		if (extended)
+			page->local.env_slot = f->env_slot;
 	}
 
 	// type check
@@ -643,6 +678,8 @@ static void load_rsave_array(int slot, struct rsave_heap_array *a)
 	struct page *page = alloc_page(ARRAY_PAGE, a->data_type, a->nr_slots);
 	page->array.struct_type = resolve_struct_symbol(&a->struct_type);
 	page->array.rank = a->rank_minus_1 + 1;
+	page->array.elem_slots = a->elem_slots;
+	page->array.struct_refs = a->struct_refs;
 	for (int i = 0; i < a->nr_slots; i++)
 		page->values[i].i = a->slots[i];
 
@@ -705,7 +742,7 @@ static void load_rsave_heap(struct rsave *save)
 		enum rsave_heap_tag *tag = save->heap[slot];
 		switch (*tag) {
 		case RSAVE_GLOBALS:
-		case RSAVE_LOCALS:   load_rsave_frame(slot, save->heap[slot]);    break;
+		case RSAVE_LOCALS:   load_rsave_frame(slot, save->heap[slot], save->version); break;
 		case RSAVE_STRING:   load_rsave_string(slot, save->heap[slot]);   break;
 		case RSAVE_ARRAY:    load_rsave_array(slot, save->heap[slot]);    break;
 		case RSAVE_STRUCT:   load_rsave_struct(slot, save->heap[slot]);   break;
@@ -746,8 +783,10 @@ static void load_rsave_call_stack(struct rsave *save)
 	int32_t return_address = -1;
 	for (int i = 0; i < save->nr_call_frames; i++) {
 		if (save->call_frames[i].type != RSAVE_CALL_STACK_BOTTOM) {
-			int fno = ain_get_function(ain, rr->caller_func);
-			if (fno < 0)
+			bool extended = save->version == RSAVE_XSYS4_AIN14_VERSION;
+			int fno = extended ? rr->func_id : ain_get_function(ain, rr->caller_func);
+			if (fno < 0 || fno >= ain->nr_functions ||
+					(extended && strcmp(ain->functions[fno].name, rr->caller_func)))
 				VM_ERROR("Failed to load VM image: function '%s' not found", display_sjis0(rr->caller_func));
 			if (ain->functions[fno].crc != rr->crc)
 				VM_ERROR("Failed to load VM image: CRC mismatch for function '%s'", display_sjis0(rr->caller_func));
@@ -766,7 +805,8 @@ static void load_rsave_call_stack(struct rsave *save)
 	}
 	// RSM records instruction pointer after the CALLSYS instruction, but
 	// xsystem4 expects the address of the CALLSYS instruction, so -6.
-	instr_ptr = return_address - 6;
+	instr_ptr = return_address -
+		(save->version == RSAVE_XSYS4_AIN14_VERSION ? instruction_width(CALLHLL) : 6);
 }
 
 static void load_json_stack(cJSON *json)

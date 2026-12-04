@@ -196,7 +196,7 @@ int sjis_count_char(const char *_src) {
 	int c = 0;
 
 	while(*src) {
-		if (SJIS_2BYTE(*src)) {
+		if (SJIS_2BYTE(*src) && src[1]) {
 			src++;
 		}
 		c++; src++;

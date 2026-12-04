@@ -243,6 +243,24 @@ void delete_page_vars(struct page *page)
 	}
 	for (int i = page->nr_vars - 1; i >= 0; i--) {
 		enum ain_data_type dt = variable_type(page, i, NULL, NULL);
+		if (page->type == LOCAL_PAGE && AIN_VERSION_GTE(ain, 14, 0)) {
+			const struct ain_function *f = &ain->functions[page->index];
+			if (i < f->nr_args && (dt == AIN_REF_INT || dt == AIN_REF_BOOL ||
+					dt == AIN_REF_FLOAT || dt == AIN_REF_LONG_INT))
+				continue;
+			const struct ain_type *inner = f->vars[i].type.array_type;
+			// A stored scalar reference has a retained page and a separate
+			// index slot. Parameters can instead borrow their caller's page.
+			if (i >= f->nr_args && dt == AIN_WRAP && inner &&
+					(inner->data == AIN_INT || inner->data == AIN_BOOL ||
+					 inner->data == AIN_FLOAT || inner->data == AIN_LONG_INT))
+				dt = AIN_REF_INT;
+			// A temporary interface return owns its object slot; the
+			// accompanying vtable offset is not a heap reference.
+			if (i >= f->nr_args && dt == AIN_WRAP && inner &&
+					(inner->data == AIN_IFACE || inner->data == AIN_IFACE_WRAP))
+				dt = AIN_REF_STRUCT;
+		}
 		if (page->type == STRUCT_PAGE && (dt == AIN_IFACE || dt == AIN_IFACE_WRAP)) {
 			dt = AIN_STRUCT;
 		}
@@ -289,7 +307,11 @@ struct page *copy_page(struct page *src)
 	}
 	copy_depth++;
 	for (int i = 0; i < src->nr_vars; i++) {
-		dst->values[i] = vm_copy(src->values[i], variable_type(src, i, NULL, NULL));
+		enum ain_data_type type = variable_type(src, i, NULL, NULL);
+		// Copy the array, not the identities of its wrapped class instances.
+		if (src->type == ARRAY_PAGE && src->array.struct_refs && type == AIN_STRUCT)
+			type = AIN_REF_STRUCT;
+		dst->values[i] = vm_copy(src->values[i], type);
 	}
 	copy_depth--;
 	return dst;
@@ -320,7 +342,11 @@ int alloc_struct(int no)
 	heap_set_page(slot, alloc_page(STRUCT_PAGE, no, s->nr_members));
 	for (int i = 0; i < s->nr_members; i++) {
 		if (s->members[i].type.data == AIN_STRUCT) {
-			heap[slot].page->values[i].i = alloc_struct(s->members[i].type.struc);
+			// System 4.3 emits DELETE/NEW for embedded structs in its
+			// generated constructor. A placeholder must not run a destructor
+			// for an object that has never acquired its resources.
+			heap[slot].page->values[i].i = AIN_VERSION_GTE(ain, 14, 0) && s->constructor > 0
+				? -1 : alloc_struct(s->members[i].type.struc);
 		} else if (s->members[i].type.data == AIN_ARRAY) {
 			int aslot = heap_alloc_slot(VM_PAGE);
 			struct ain_type *elem = s->members[i].type.array_type;
@@ -329,6 +355,8 @@ int alloc_struct(int no)
 			struct page *ap = alloc_page(ARRAY_PAGE, elem_to_array_type(&s->members[i].type), 0);
 			ap->array.struct_type = (elem && elem->struc >= 0) ? elem->struc : s->members[i].type.struc;
 			ap->array.rank = 1;
+			ap->array.struct_refs = ap->a_type == AIN_ARRAY_STRUCT
+				&& s->members[i].type.array_type->data == AIN_WRAP;
 			heap_set_page(aslot, ap);
 			heap[slot].page->values[i].i = aslot;
 		} else if (s->members[i].type.data == AIN_OPTION) {
@@ -353,9 +381,8 @@ void init_struct(int no, int slot)
 {
 	struct ain_struct *s = &ain->structures[no];
 	for (int i = 0; i < s->nr_members; i++) {
-		if (s->members[i].type.data == AIN_STRUCT) {
+		if (s->members[i].type.data == AIN_STRUCT && heap[slot].page->values[i].i != -1)
 			init_struct(s->members[i].type.struc, heap[slot].page->values[i].i);
-		}
 	}
 	if (s->constructor > 0) {
 		vm_call(s->constructor, slot);
@@ -583,23 +610,30 @@ struct page *array_erase(struct page *page, int i, bool *success)
 		VM_ERROR("Not an array");
 	if (page->array.rank != 1)
 		VM_ERROR("Tried erasing from a multi-dimensional array");
-	if (!array_index_ok(page, i))
+	int width = max(1, page->array.elem_slots);
+	if (i < 0 || i >= page->nr_vars / width)
 		return page;
 
-	// if array will be empty...
 	if (page->nr_vars == 1) {
+		// Generic HLL arrays need their element metadata even when empty;
+		// the next PushBack has no other source for the concrete type.
+		struct page *empty = NULL;
+		if (AIN_VERSION_GTE(ain, 14, 0)) {
+			empty = alloc_page(ARRAY_PAGE, page->a_type, 0);
+			empty->array = page->array;
+		}
 		delete_page_vars(page);
 		free_page(page);
 		*success = true;
-		return NULL;
+		return empty;
 	}
 
-	// delete variable, shift subsequent variables, then realloc page
+	// The first slot carries the value; the rest may be interface metadata.
+	i *= width;
 	variable_fini(page->values[i], array_type(page->a_type), true);
-	for (int j = i + 1; j < page->nr_vars; j++) {
-		page->values[j-1] = page->values[j];
-	}
-	page->nr_vars--;
+	page->nr_vars -= width;
+	memmove(page->values + i, page->values + i + width,
+		(page->nr_vars - i) * sizeof(*page->values));
 	page = xrealloc(page, sizeof(struct page) + sizeof(union vm_value) * page->nr_vars);
 
 	*success = true;

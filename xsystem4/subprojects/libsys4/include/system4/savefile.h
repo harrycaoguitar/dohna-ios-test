@@ -150,7 +150,10 @@ struct rsave_return_record {
 	char *caller_func;
 	int32_t local_addr;  // offset from the function address
 	int32_t crc;
+	int32_t func_id;  // XSystem4 System 4.3 extension
 };
+
+#define RSAVE_XSYS4_AIN14_VERSION 10
 
 // Save data structure of system.ResumeSave
 struct rsave {
@@ -213,6 +216,7 @@ struct rsave_heap_frame {
 	int32_t nr_types;
 	int32_t *types;
 	int32_t struct_ptr;  // only in RSAVE_LOCALS, version 9+
+	int32_t env_slot;    // XSystem4 System 4.3 extension
 	int32_t nr_slots;
 	int32_t slots[];
 };
@@ -237,6 +241,8 @@ struct rsave_heap_array {
 	// This is usually `nr_slots > 0 ? 1 : 0`, but is 1 when the size is reduced
 	// to 0 by Array.Erase().
 	int32_t is_not_empty;
+	int32_t elem_slots;  // XSystem4 System 4.3 extension
+	bool struct_refs;
 	int32_t nr_slots;
 	int32_t slots[];
 };

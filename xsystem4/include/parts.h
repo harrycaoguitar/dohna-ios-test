@@ -54,6 +54,9 @@ bool PE_SetVGaugeRate(int parts_no, float numerator, float denominator, int stat
 bool PE_SetVGaugeRate_int(int parts_no, int numerator, int denominator, int state);
 bool PE_SetVGaugeSurfaceArea(int parts_no, int x, int y, int w, int h, int state);
 bool PE_SetNumeralCG(int parts_no, struct string *cg_name, int state);
+void PE_SetNumeralShowType(int parts_no, int type, int state);
+void PE_SetNumeralFont(int parts_no, int face, int size, int r, int g, int b,
+		float bold, int er, int eg, int eb, float edge, int state);
 bool PE_SetNumeralCG_by_index(int parts_no, int cg_no, int state);
 bool PE_SetNumeralLinkedCGNumberWidthWidthList_by_index(int parts_no, int cg_no,
 		int w0, int w1, int w2, int w3, int w4, int w5, int w6, int w7, int w8,
@@ -62,6 +65,7 @@ bool PE_SetNumeralLinkedCGNumberWidthWidthList(int parts_no, struct string *cg_n
 		int w0, int w1, int w2, int w3, int w4, int w5, int w6, int w7, int w8,
 		int w9, int w_minus, int w_comma, int state);
 bool PE_SetNumeralNumber(int parts_no, int n, int state);
+int PE_GetNumeralNumber(int parts_no, int state);
 bool PE_SetNumeralShowComma(int parts_no, bool show_comma, int state);
 bool PE_SetNumeralSpace(int parts_no, int space, int state);
 bool PE_SetNumeralLength(int parts_no, int length, int state);
@@ -132,6 +136,8 @@ void PE_set_active_controller(int controller_no);
 int PE_get_active_controller(void);
 int PE_get_system_controller(void);
 int PE_get_nr_controllers(void);
+int PE_get_controller_index(int id);
+int PE_get_controller_id(int index);
 int PE_NumofChild(int parts_no);
 int PE_GetChildIndex(int parts_no, int child_no);
 int PE_GetChild(int parts_no, int child_index);
@@ -139,6 +145,7 @@ void PE_SetPanelSize(int parts_no, int w, int h);
 void PE_SetPanelColor(int parts_no, int r, int g, int b, int a);
 void PE_parts_set_want_save(int parts_no, bool want_save);
 bool PE_save_thumbnail(struct string *filename, int reduction_factor);
+bool PE_save_thumbnail_width(struct string *filename, int width);
 bool PE_init_parts_movie(int parts_no, int width, int height, int bg_r, int bg_g, int bg_b, int state);
 int PE_get_movie_sprite(int parts_no, int state);
 float PE_parts_get_absolute_x(int parts_no);
@@ -236,6 +243,8 @@ void PE_SetClickMissSoundName(struct string *sound_name);
 void PE_SetPartsSoundName(int parts_no, struct string *sound_name, int state);
 void PE_BeginInput(void);
 void PE_EndInput(void);
+void PE_BeginInputScope(void);
+void PE_EndInputScope(void);
 int PE_GetClickPartsNumber(void);
 bool PE_IsCursorIn(int parts_no, int mouse_x, int mouse_y, int state);
 
@@ -402,6 +411,13 @@ int PE_GetLayoutBoxReturnSize(int parts_no);
 void PE_SetLayoutBoxAlign(int parts_no, int align);
 int PE_GetLayoutBoxAlign(int parts_no);
 void PE_SetComponentMargin(int parts_no, int top, int bottom, int left, int right);
+void PE_SetComponentClipArea(int parts_no, int x, int y, int w, int h);
+void PE_SetComponentEnableClipArea(int parts_no, bool enabled);
+bool PE_IsComponentEnableClipArea(int parts_no);
+int PE_GetComponentClipAreaPosX(int parts_no);
+int PE_GetComponentClipAreaPosY(int parts_no);
+int PE_GetComponentClipAreaPosWidth(int parts_no);
+int PE_GetComponentClipAreaPosHeight(int parts_no);
 int PE_GetComponentMarginTop(int parts_no);
 int PE_GetComponentMarginBottom(int parts_no);
 int PE_GetComponentMarginLeft(int parts_no);

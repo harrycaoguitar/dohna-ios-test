@@ -19,10 +19,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <unistd.h>
 #include "cJSON.h"
 
 #include "system4.h"
 #include "system4/ain.h"
+#include "system4/buffer.h"
 #include "system4/file.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
@@ -605,4 +607,369 @@ int delete_save_file(const char *filename)
 	}
 	free(path);
 	return 1;
+}
+
+/* Serialize the data behind ISavable references, not VM stack frames. */
+#define STRUCT_SAVE_MAX (64 * 1024 * 1024)
+static const char struct_save_magic[] = "XS4S\1";
+enum struct_save_value {
+	SV_INT, SV_STRING, SV_STRUCT, SV_ARRAY, SV_NULL_ARRAY,
+	SV_DELEGATE, SV_OPTION, SV_NULL_STRUCT,
+};
+
+static bool struct_save_scalar(enum ain_data_type type)
+{
+	switch (type) {
+	case AIN_INT:
+	case AIN_BOOL:
+	case AIN_FLOAT:
+	case AIN_LONG_INT:
+	case AIN_ENUM:
+	case AIN_ENUM2:
+	case AIN_VOID:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool struct_save_array_type(enum ain_data_type type)
+{
+	switch (type) {
+	case AIN_ARRAY:
+	case AIN_ARRAY_TYPE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// The compiler lays out single-value options as a payload followed by
+// an AIN_VOID slot holding the tag (Some=0, None=1).
+static const struct ain_type *struct_save_option(struct page *p, int i)
+{
+	if (p->type != STRUCT_PAGE || i + 1 >= p->nr_vars)
+		return NULL;
+	const struct ain_variable *members = ain->structures[p->index].members;
+	const struct ain_type *inner = members[i].type.array_type;
+	if (members[i].type.data != AIN_OPTION || members[i + 1].type.data != AIN_VOID || !inner)
+		return NULL;
+	return struct_save_scalar(inner->data) || inner->data == AIN_STRING
+		|| inner->data == AIN_STRUCT || struct_save_array_type(inner->data) ? inner : NULL;
+}
+
+static bool write_struct_value(struct buffer *out, union vm_value value, enum ain_data_type type, int depth,
+		const char **unsupported_member)
+{
+	if (depth > 64 || out->index >= STRUCT_SAVE_MAX)
+		return false;
+	if (struct_save_scalar(type)) {
+		buffer_write_int8(out, SV_INT);
+		buffer_write_int32(out, value.i);
+		return true;
+	}
+	if (type == AIN_DELEGATE) {
+		// Callbacks belong to the live scene, not the saved game state.
+		buffer_write_int8(out, SV_DELEGATE);
+		return true;
+	}
+	if (type == AIN_STRUCT && value.i == -1) {
+		buffer_write_int8(out, SV_NULL_STRUCT);
+		return true;
+	}
+	if (type == AIN_STRING && string_index_valid(value.i)) {
+		buffer_write_int8(out, SV_STRING);
+		buffer_write_pascal_string(out, heap_get_string(value.i));
+		return true;
+	}
+	if ((type != AIN_STRUCT && !struct_save_array_type(type)) || !page_index_valid(value.i))
+		return false;
+	struct page *p = heap_get_page(value.i);
+	if (!p && type != AIN_STRUCT) {
+		buffer_write_int8(out, SV_NULL_ARRAY);
+		return true;
+	}
+	if (!p || p->type != (type == AIN_STRUCT ? STRUCT_PAGE : ARRAY_PAGE))
+		return false;
+	if (p->type == STRUCT_PAGE) {
+		buffer_write_int8(out, SV_STRUCT);
+		buffer_write_int32(out, p->index);
+	} else {
+		if (p->array.elem_slots > 1 || p->a_type == AIN_ARRAY || !struct_save_array_type(p->a_type))
+			return false;
+		buffer_write_int8(out, SV_ARRAY);
+		buffer_write_int32(out, p->a_type);
+		buffer_write_int32(out, p->array.struct_type);
+		buffer_write_int32(out, p->array.rank);
+		buffer_write_int32(out, p->array.struct_refs);
+	}
+	buffer_write_int32(out, p->nr_vars);
+	for (int i = 0; i < p->nr_vars; i++) {
+		enum ain_data_type dt = variable_type(p, i, NULL, NULL);
+		const struct ain_type *option = struct_save_option(p, i);
+		bool ok;
+		if (option) {
+			int tag = p->values[i + 1].i;
+			buffer_write_int8(out, SV_OPTION);
+			buffer_write_int8(out, tag);
+			ok = tag == 1 || (tag == 0 && write_struct_value(out, p->values[i], option->data,
+						depth + 1, unsupported_member));
+		} else {
+			ok = write_struct_value(out, p->values[i], dt, depth + 1, unsupported_member);
+		}
+		if (!ok) {
+			if (!*unsupported_member && p->type == STRUCT_PAGE)
+				*unsupported_member = ain->structures[p->index].members[i].name;
+			return false;
+		}
+		if (option)
+			i++;
+	}
+	return true;
+}
+
+static bool struct_save_read_int(struct buffer *in, int *value)
+{
+	if (buffer_remaining(in) < 4)
+		return false;
+	*value = buffer_read_int32(in);
+	return true;
+}
+
+static bool read_struct_value(struct buffer *in, union vm_value *value, enum ain_data_type type,
+		int struct_type, int rank, int depth)
+{
+	if (depth > 64 || !buffer_remaining(in))
+		return false;
+	int tag = buffer_read_u8(in);
+	if (struct_save_scalar(type))
+		return tag == SV_INT && struct_save_read_int(in, &value->i);
+	if (type == AIN_DELEGATE && tag == SV_DELEGATE) {
+		*value = vm_int(heap_alloc_page(NULL));
+		return true;
+	}
+	if (type == AIN_STRUCT && tag == SV_NULL_STRUCT && depth > 0) {
+		*value = vm_int(-1);
+		return true;
+	}
+	if (type == AIN_STRING) {
+		int len;
+		if (tag != SV_STRING || !struct_save_read_int(in, &len) || len < 0
+		    || (size_t)len > buffer_remaining(in))
+			return false;
+		*value = vm_int(heap_alloc_string(make_string(buffer_strdata(in), len)));
+		buffer_skip(in, len);
+		return true;
+	}
+	bool array = struct_save_array_type(type);
+	if (array && tag == SV_NULL_ARRAY) {
+		*value = vm_int(heap_alloc_page(NULL));
+		return true;
+	}
+	if (!(array ? tag == SV_ARRAY : type == AIN_STRUCT && tag == SV_STRUCT))
+		return false;
+
+	int index, count, element = -1, saved_rank = 1, refs = 0;
+	if (!struct_save_read_int(in, &index))
+		return false;
+	if (array && (!struct_save_read_int(in, &element) || !struct_save_read_int(in, &saved_rank)
+		      || !struct_save_read_int(in, &refs)))
+		return false;
+	if (!struct_save_read_int(in, &count) || count < 0 || (size_t)count > buffer_remaining(in))
+		return false;
+	if (array) {
+		if (index == AIN_ARRAY || !struct_save_array_type(index) || saved_rank < 1 || saved_rank > 64
+		    || (rank > 0 && rank != saved_rank) || refs < 0 || refs > 1
+		    || element < -1 || element >= ain->nr_structures
+		    || (struct_type >= 0 && struct_type != element)
+		    || (type != AIN_ARRAY && type != index))
+			return false;
+	} else if (index < 0 || index >= ain->nr_structures || index != struct_type
+		   || count != ain->structures[index].nr_members) {
+		return false;
+	}
+	struct page *p = alloc_page(array ? ARRAY_PAGE : STRUCT_PAGE, index, count);
+	p->array.struct_type = element;
+	p->array.rank = saved_rank;
+	p->array.elem_slots = 0;
+	p->array.struct_refs = refs;
+	for (int i = 0; i < count; i++) {
+		int member, member_rank;
+		enum ain_data_type dt = variable_type(p, i, &member, &member_rank);
+		const struct ain_type *option = struct_save_option(p, i);
+		if (option && buffer_remaining(in) >= 2 && buffer_read_u8(in) == SV_OPTION) {
+			int option_tag = buffer_read_u8(in);
+			p->values[i].i = -1;
+			p->values[i + 1].i = option_tag;
+			if (option_tag == 1 || (option_tag == 0 && read_struct_value(in, &p->values[i],
+						option->data, option->struc, option->rank, depth + 1))) {
+				i++;
+				continue;
+			}
+		} else if (!option && read_struct_value(in, &p->values[i], dt, member, member_rank, depth + 1)) {
+			continue;
+		}
+		for (int j = 0; j < i; j++) {
+			const struct ain_type *o = struct_save_option(p, j);
+			if (o) {
+				if (p->values[j + 1].i == 0)
+					variable_fini(p->values[j], o->data, false);
+				j++;
+			} else {
+				variable_fini(p->values[j], variable_type(p, j, NULL, NULL), false);
+			}
+		}
+		free_page(p);
+		return false;
+	}
+	*value = vm_int(heap_alloc_page(p));
+	return true;
+}
+
+static bool struct_save_path_write(const char *path, const void *data, size_t size)
+{
+	size_t len = strlen(path) + 32;
+	char *temp = xmalloc(len);
+	snprintf(temp, len, "%s.%ld.tmp", path, (long)getpid());
+	FILE *out = file_open_utf8(temp, "wb");
+	bool ok = false;
+	if (out) {
+		bool wrote = fwrite(data, 1, size, out) == size;
+		ok = !fclose(out) && wrote && replace_file_utf8(temp, path);
+		if (!ok)
+			remove_utf8(temp);
+	}
+	free(temp);
+	return ok;
+}
+
+static bool struct_save_valid_list(const struct page *roots)
+{
+	if (!roots || roots->type != ARRAY_PAGE || roots->a_type != AIN_ARRAY_INT
+	    || roots->nr_vars <= 0 || roots->nr_vars > 1024)
+		return false;
+	for (int i = 0; i < roots->nr_vars; i++) {
+		int slot = roots->values[i].i;
+		if (slot <= 0 || !page_index_valid(slot) || !heap_get_page(slot)
+		    || heap_get_page(slot)->type != STRUCT_PAGE)
+			return false;
+		for (int j = 0; j < i; j++)
+			if (roots->values[j].i == slot)
+				return false;
+	}
+	return true;
+}
+
+static void apply_struct_save(struct page *live, struct page *loaded)
+{
+	if (!loaded || !live || loaded->type != STRUCT_PAGE || live->type != STRUCT_PAGE
+	    || loaded->index != live->index || loaded->nr_vars != live->nr_vars)
+		return;
+	for (int i = 0; i < loaded->nr_vars; i++) {
+		enum ain_data_type dt = variable_type(loaded, i, NULL, NULL);
+		if (dt == AIN_DELEGATE)
+			continue;
+		if (dt == AIN_STRUCT) {
+			int old_slot = live->values[i].i;
+			int new_slot = loaded->values[i].i;
+			if (old_slot > 0 && new_slot > 0 && page_index_valid(old_slot) && page_index_valid(new_slot)) {
+				struct page *old_child = heap_get_page(old_slot);
+				struct page *new_child = heap_get_page(new_slot);
+				if (old_child && new_child && old_child->type == STRUCT_PAGE
+				    && new_child->type == STRUCT_PAGE && old_child->index == new_child->index
+				    && old_child->nr_vars == new_child->nr_vars) {
+					apply_struct_save(old_child, new_child);
+					continue;
+				}
+			}
+		}
+		union vm_value old = live->values[i];
+		live->values[i] = loaded->values[i];
+		loaded->values[i] = old;
+	}
+}
+
+bool struct_save_file(const char *filename, const struct page *roots, bool save_folder, bool load)
+{
+	if (!*filename || !struct_save_valid_list(roots))
+		return false;
+	char *path = save_folder ? savedir_path(filename) : gamedir_path(filename);
+	bool ok = true;
+	if (!load) {
+		struct buffer out = {0};
+		const char *unsupported_member = NULL;
+		buffer_write_bytes(&out, (const uint8_t *)struct_save_magic, sizeof(struct_save_magic));
+		buffer_write_int32(&out, roots->nr_vars);
+		for (int i = 0; ok && i < roots->nr_vars; i++)
+			ok = write_struct_value(&out, roots->values[i], AIN_STRUCT, 0, &unsupported_member);
+		if (!ok)
+			WARNING("Cannot serialize %s: unsupported structure field %s",
+				display_utf0(path), unsupported_member ? display_sjis0(unsupported_member) : "(root)");
+		ok = ok && out.index <= STRUCT_SAVE_MAX && struct_save_path_write(path, out.buf, out.index);
+		free(out.buf);
+	} else {
+		off_t disk_size = file_size(path);
+		size_t len = 0;
+		uint8_t *data = disk_size > 0 && disk_size <= STRUCT_SAVE_MAX ? file_read(path, &len) : NULL;
+		struct buffer in;
+		buffer_init(&in, data, len);
+		int count;
+		ok = data && len <= STRUCT_SAVE_MAX && buffer_check_bytes(&in, struct_save_magic, sizeof(struct_save_magic))
+			&& struct_save_read_int(&in, &count) && count == roots->nr_vars;
+		union vm_value *values = xcalloc(roots->nr_vars, sizeof(*values));
+		int parsed = 0;
+		while (ok && parsed < roots->nr_vars) {
+			int dest = roots->values[parsed].i;
+			ok = read_struct_value(&in, &values[parsed], AIN_STRUCT, heap_get_page(dest)->index, 0, 0);
+			if (ok)
+				parsed++;
+		}
+		ok = ok && !buffer_remaining(&in);
+		// Apply only after the entire document validates. The destination's
+		// embedded objects keep their identities and live callbacks.
+		for (int i = 0; i < parsed; i++) {
+			int src = values[i].i;
+			if (ok)
+				apply_struct_save(heap_get_page(roots->values[i].i), heap_get_page(src));
+			exit_unref(src);
+		}
+		free(values);
+		free(data);
+	}
+	free(path);
+	return ok;
+}
+
+static char *struct_comment_path(const char *filename, bool save_folder)
+{
+	char *base = save_folder ? savedir_path(filename) : gamedir_path(filename);
+	size_t n = strlen(base) + sizeof(".comment");
+	base = xrealloc(base, n);
+	strcat(base, ".comment");
+	return base;
+}
+
+bool struct_save_comment(const char *filename, bool save_folder, const struct string *comment)
+{
+	if (!*filename)
+		return false;
+	char *path = struct_comment_path(filename, save_folder);
+	bool ok = struct_save_path_write(path, comment->text, comment->size);
+	free(path);
+	return ok;
+}
+
+struct string *struct_load_comment(const char *filename, bool save_folder)
+{
+	if (!*filename)
+		return NULL;
+	char *path = struct_comment_path(filename, save_folder);
+	off_t length = file_size(path);
+	size_t size = 0;
+	char *bytes = length > 0 && length <= STRUCT_SAVE_MAX ? file_read(path, &size) : NULL;
+	free(path);
+	struct string *result = bytes && size <= STRUCT_SAVE_MAX ? make_string(bytes, size)
+		: length == 0 ? string_ref(&EMPTY_STRING) : NULL;
+	free(bytes);
+	return result;
 }

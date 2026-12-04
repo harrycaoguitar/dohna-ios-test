@@ -210,6 +210,7 @@ void exit_unref(int slot)
 				case AIN_IFACE:
 				case AIN_DELEGATE:
 				case AIN_ARRAY_TYPE:
+				case AIN_ARRAY:
 				case AIN_REF_TYPE:
 					if (page->values[i].i == -1)
 						break;

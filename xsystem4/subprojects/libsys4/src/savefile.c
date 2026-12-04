@@ -762,7 +762,7 @@ static struct rsave_call_frame *parse_call_frames(struct buffer *r, int *num)
 	return frames;
 }
 
-static void parse_return_record(struct buffer *r, struct rsave_return_record *f)
+static void parse_return_record(struct buffer *r, struct rsave_return_record *f, int version)
 {
 	f->return_addr = buffer_read_int32(r);
 	if (f->return_addr == -1)
@@ -770,6 +770,8 @@ static void parse_return_record(struct buffer *r, struct rsave_return_record *f)
 	f->caller_func = strdup(buffer_skip_string(r));
 	f->local_addr = buffer_read_int32(r);
 	f->crc = buffer_read_int32(r);
+	if (version == RSAVE_XSYS4_AIN14_VERSION)
+		f->func_id = buffer_read_int32(r);
 }
 
 static struct rsave_heap_frame *parse_heap_frame(struct buffer *r, int32_t version, enum rsave_heap_tag tag)
@@ -791,6 +793,10 @@ static struct rsave_heap_frame *parse_heap_frame(struct buffer *r, int32_t versi
 	f.types = parse_int_array(r, &f.nr_types);
 	if (tag == RSAVE_LOCALS && version >= 9)
 		f.struct_ptr = buffer_read_int32(r);
+	if (tag == RSAVE_LOCALS && version == RSAVE_XSYS4_AIN14_VERSION) {
+		f.func.id = buffer_read_int32(r);
+		f.env_slot = buffer_read_int32(r);
+	}
 	int slots_size = buffer_read_int32(r);
 	if (slots_size % sizeof(int32_t) != 0) {
 		free(f.func.name);
@@ -833,6 +839,10 @@ static struct rsave_heap_array *parse_heap_array(struct buffer *r, int32_t versi
 	a.struct_type = parse_rsave_symbol(r, version);
 	a.root_rank = buffer_read_int32(r);
 	a.is_not_empty = buffer_read_int32(r);
+	if (version == RSAVE_XSYS4_AIN14_VERSION) {
+		a.elem_slots = buffer_read_int32(r);
+		a.struct_refs = buffer_read_int32(r) != 0;
+	}
 
 	int slots_size = buffer_read_int32(r);
 	if (slots_size % sizeof(int32_t) != 0) {
@@ -905,7 +915,8 @@ enum savefile_error rsave_parse(uint8_t *buf, size_t len, enum rsave_read_mode m
 	buffer_skip(&r, 4);
 
 	rs->version = buffer_read_int32(&r);
-	if (rs->version != 4 && rs->version != 6 && rs->version != 7 && rs->version != 9)
+	if (rs->version != 4 && rs->version != 6 && rs->version != 7 && rs->version != 9 &&
+			rs->version != RSAVE_XSYS4_AIN14_VERSION)
 		return SAVEFILE_UNSUPPORTED_FORMAT;
 	rs->key = strdup(buffer_skip_string(&r));
 	if (rs->version >= 7) {
@@ -921,7 +932,7 @@ enum savefile_error rsave_parse(uint8_t *buf, size_t len, enum rsave_read_mode m
 		return SAVEFILE_SUCCESS;
 	}
 
-	parse_return_record(&r, &rs->ip);
+	parse_return_record(&r, &rs->ip, rs->version);
 	rs->uk1 = buffer_read_int32(&r);
 	if (rs->uk1)
 		ERROR("unexpected");
@@ -930,7 +941,7 @@ enum savefile_error rsave_parse(uint8_t *buf, size_t len, enum rsave_read_mode m
 	rs->nr_return_records = buffer_read_int32(&r);
 	rs->return_records = xcalloc(rs->nr_return_records, sizeof(struct rsave_return_record));
 	for (int i = 0; i < rs->nr_return_records; i++)
-		parse_return_record(&r, &rs->return_records[i]);
+		parse_return_record(&r, &rs->return_records[i], rs->version);
 
 	rs->uk2 = buffer_read_int32(&r);
 	rs->uk3 = buffer_read_int32(&r);
@@ -987,7 +998,7 @@ static void write_rsave_symbol(struct buffer *w, struct rsave_symbol *sym)
 		buffer_write_int32(w, sym->id);
 }
 
-static void write_return_record(struct buffer *w, struct rsave_return_record *f)
+static void write_return_record(struct buffer *w, struct rsave_return_record *f, int version)
 {
 	buffer_write_int32(w, f->return_addr);
 	if (f->return_addr == -1)
@@ -995,6 +1006,8 @@ static void write_return_record(struct buffer *w, struct rsave_return_record *f)
 	buffer_write_cstringz(w, f->caller_func);
 	buffer_write_int32(w, f->local_addr);
 	buffer_write_int32(w, f->crc);
+	if (version == RSAVE_XSYS4_AIN14_VERSION)
+		buffer_write_int32(w, f->func_id);
 }
 
 static void write_heap_frame(struct buffer *w, enum rsave_heap_tag tag, int32_t version, struct rsave_heap_frame *f)
@@ -1009,6 +1022,10 @@ static void write_heap_frame(struct buffer *w, enum rsave_heap_tag tag, int32_t 
 		buffer_write_int32(w, f->types[i]);
 	if (tag == RSAVE_LOCALS && version >= 9)
 		buffer_write_int32(w, f->struct_ptr);
+	if (tag == RSAVE_LOCALS && version == RSAVE_XSYS4_AIN14_VERSION) {
+		buffer_write_int32(w, f->func.id);
+		buffer_write_int32(w, f->env_slot);
+	}
 	buffer_write_int32(w, f->nr_slots * sizeof(int32_t));
 	for (int i = 0; i < f->nr_slots; i++)
 		buffer_write_int32(w, f->slots[i]);
@@ -1036,6 +1053,10 @@ static void write_heap_array(struct buffer *w, int32_t version, struct rsave_hea
 	write_rsave_symbol(w, &a->struct_type);
 	buffer_write_int32(w, a->root_rank);
 	buffer_write_int32(w, a->is_not_empty);
+	if (version == RSAVE_XSYS4_AIN14_VERSION) {
+		buffer_write_int32(w, a->elem_slots);
+		buffer_write_int32(w, a->struct_refs);
+	}
 	buffer_write_int32(w, a->nr_slots * sizeof(int32_t));
 	for (int i = 0; i < a->nr_slots; i++)
 		buffer_write_int32(w, a->slots[i]);
@@ -1083,7 +1104,7 @@ enum savefile_error rsave_write(struct rsave *rs, FILE *out, bool encrypt, int c
 			buffer_write_cstringz(&w, rs->comments[i]);
 	}
 	if (!rs->comments_only) {
-		write_return_record(&w, &rs->ip);
+		write_return_record(&w, &rs->ip, rs->version);
 		buffer_write_int32(&w, rs->uk1);
 		buffer_write_int32(&w, rs->stack_size);
 		for (int i = 0; i < rs->stack_size; i++)
@@ -1107,7 +1128,7 @@ enum savefile_error rsave_write(struct rsave *rs, FILE *out, bool encrypt, int c
 
 		buffer_write_int32(&w, rs->nr_return_records);
 		for (int i = 0; i < rs->nr_return_records; i++)
-			write_return_record(&w, &rs->return_records[i]);
+			write_return_record(&w, &rs->return_records[i], rs->version);
 		buffer_write_int32(&w, rs->uk2);
 		buffer_write_int32(&w, rs->uk3);
 		buffer_write_int32(&w, rs->uk4);

@@ -41,6 +41,7 @@ char *readdir_utf8(UDIR *dir);
 int stat_utf8(const char *path, ustat *st);
 char *realpath_utf8(const char *upath);
 int remove_utf8(const char *path);
+bool replace_file_utf8(const char *src, const char *dst);
 int rmdir_utf8(const char *path);
 FILE *file_open_utf8(const char *path, const char *mode);
 void *file_read(const char *path, size_t *len_out);

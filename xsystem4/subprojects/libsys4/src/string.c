@@ -115,9 +115,10 @@ struct string *integer_to_string(int n)
 
 static void number_zen2han(char *buf)
 {
-	for (int src = 0, dst = 0; buf[src];) {
+	size_t src = 0, dst = 0;
+	while (buf[src]) {
 		uint8_t b1 = buf[src];
-		if (SJIS_2BYTE(b1)) {
+		if (SJIS_2BYTE(b1) && buf[src + 1]) {
 			uint8_t b2 = buf[src+1];
 			int digit_base = use_gbk ? 0xb0 : 0x4f;
 			if (b1 == (use_gbk ? 0xa3 : 0x82) && b2 >= digit_base && b2 < digit_base + 10) {
@@ -140,6 +141,7 @@ static void number_zen2han(char *buf)
 			buf[dst++] = buf[src++];
 		}
 	}
+	buf[dst] = '\0';
 }
 
 int string_to_integer(struct string *s)

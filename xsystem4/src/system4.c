@@ -77,6 +77,7 @@ struct config config = {
 // SaveFolder from System40.ini. It is converted to a path in config.save_dir
 // only after .xsys4rc files are read, since they may change the encoding.
 static char *ini_save_folder = NULL;
+static bool manual_proportional_text;
 
 static struct string *ini_string(struct ini_entry *entry)
 {
@@ -212,6 +213,7 @@ static void read_user_config_file(const char *path, const char *basedir)
 			}
 		} else if (!strcmp(ini[i].name->text, "font-proportional")) {
 			config.proportional_text = ini_boolean(&ini[i]);
+			manual_proportional_text = true;
 		} else if (!strcmp(ini[i].name->text, "msgskip-delay")) {
 			config.msgskip_delay = ini_integer(&ini[i]);
 			if (config.msgskip_delay < 0) {
@@ -656,6 +658,9 @@ int main(int argc, char *argv[])
 		config.view_width = 1280;
 		config.view_height = 720;
 	}
+	// The GBK build uses proportional UI fonts, including for Latin headings.
+	if (AIN_VERSION_GTE(ain, 14, 0) && use_gbk && !manual_proportional_text)
+		config.proportional_text = true;
 
 	if (audit) {
 		ain_audit(stdout, ain);

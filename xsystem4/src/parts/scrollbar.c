@@ -20,6 +20,7 @@
 #include "asset_manager.h"
 #include "parts.h"
 #include "parts_internal.h"
+#include "hit-test.h"
 
 static int max_pos(struct parts_scrollbar *s)
 {
@@ -317,6 +318,11 @@ void parts_scrollbar_mouse(struct parts *p, Point pos, bool down,
 	int offset = s->horizontal
 		? pos.x - p->global.pos.x - p->sprites[0].common.origin_offset.x
 		: pos.y - p->global.pos.y - p->sprites[0].common.origin_offset.y;
+	mat4 transform;
+	float x, y;
+	if (parts_sprite_transform(p, &p->sprites[0].common, transform) &&
+			parts_hit_local(transform, pos.x, pos.y, &x, &y))
+		offset = lroundf(s->horizontal ? x : y);
 	enum parts_scrollbar_region region = hovered ? hit_region(s, offset) : PARTS_SCROLLBAR_NONE;
 	set_hover(s, region);
 	if (!down || !parts_began_click || !parts_is_visible(p)) {

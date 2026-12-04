@@ -74,6 +74,12 @@ if not meson.is_cross_build()
             include_directories : incdir, dependencies : sdl2,
             c_args : ['-UNDEBUG'])
     test('viewport', viewport_test)
+    test('parts-hit-transform', executable('test-parts-hit-transform',
+            'test/parts-hit-transform.c', dependencies : cglm, c_args : ['-UNDEBUG']))
+    test('string-numbers', executable('test-string-numbers', 'test/string-numbers.c',
+            dependencies : libsys4_dep, c_args : ['-UNDEBUG']))
+    test('resume-metadata', executable('test-resume-metadata', 'test/resume-metadata.c',
+            dependencies : libsys4_dep, c_args : ['-UNDEBUG']))
 endif
 
 install_subdir('shaders', install_dir : get_option('datadir') / 'xsystem4')

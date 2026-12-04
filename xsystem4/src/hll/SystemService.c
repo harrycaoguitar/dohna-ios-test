@@ -19,6 +19,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI
@@ -45,6 +46,68 @@
 #include "xsystem4.h"
 #include "hll.h"
 #include "system4/file.h"
+
+// The game uses these variables to pass a load request across system.Reset.
+// Keep the strings outside the VM heap and across module reinitialization.
+static struct game_variable {
+	struct string *key;
+	struct string *value;
+} *game_variables;
+static int nr_game_variables;
+
+static int game_variable_index(const struct string *key)
+{
+	for (int i = 0; i < nr_game_variables; i++)
+		if (!strcmp(game_variables[i].key->text, key->text))
+			return i;
+	return -1;
+}
+
+static bool SystemService_GameVariable_IsExist(struct string *key)
+{
+	return game_variable_index(key) >= 0;
+}
+
+static void SystemService_GameVariable_Set(struct string *key, struct string *value)
+{
+	int i = game_variable_index(key);
+	if (i < 0) {
+		i = nr_game_variables++;
+		game_variables = xrealloc(game_variables, nr_game_variables * sizeof(*game_variables));
+		game_variables[i].key = string_ref(key);
+	} else {
+		free_string(game_variables[i].value);
+	}
+	game_variables[i].value = string_ref(value);
+}
+
+static struct string *SystemService_GameVariable_Get(struct string *key)
+{
+	int i = game_variable_index(key);
+	return string_ref(i >= 0 ? game_variables[i].value : &EMPTY_STRING);
+}
+
+static int SystemService_GameVariable_NumofKey(void)
+{
+	return nr_game_variables;
+}
+
+static struct string *SystemService_GameVariable_GetKey(int i)
+{
+	return string_ref(i >= 0 && i < nr_game_variables ? game_variables[i].key : &EMPTY_STRING);
+}
+
+static void SystemService_GameVariable_Erase(struct string *key)
+{
+	int i = game_variable_index(key);
+	if (i < 0)
+		return;
+	free_string(game_variables[i].key);
+	free_string(game_variables[i].value);
+	nr_game_variables--;
+	memmove(game_variables + i, game_variables + i + 1,
+		(nr_game_variables - i) * sizeof(*game_variables));
+}
 
 #if (defined(__i386__) || defined(__x86_64__)) && defined(__GNUC__)
 #include <cpuid.h>
@@ -556,6 +619,12 @@ static void SystemService_ModuleInit(void)
 
 HLL_LIBRARY(SystemService,
 	    HLL_EXPORT(_PreLink, SystemService_PreLink),
+	    HLL_EXPORT(GameVariable_IsExist, SystemService_GameVariable_IsExist),
+	    HLL_EXPORT(GameVariable_Set, SystemService_GameVariable_Set),
+	    HLL_EXPORT(GameVariable_Get, SystemService_GameVariable_Get),
+	    HLL_EXPORT(GameVariable_NumofKey, SystemService_GameVariable_NumofKey),
+	    HLL_EXPORT(GameVariable_GetKey, SystemService_GameVariable_GetKey),
+	    HLL_EXPORT(GameVariable_Erase, SystemService_GameVariable_Erase),
 	    HLL_EXPORT(_ModuleInit, SystemService_ModuleInit),
 	    HLL_EXPORT(GetMixerNumof, mixer_get_numof),
 	    HLL_EXPORT(GetMixerName, SystemService_GetMixerName),

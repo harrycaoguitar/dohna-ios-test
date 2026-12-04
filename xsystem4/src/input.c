@@ -18,6 +18,7 @@
 #include <time.h>
 #include <SDL.h>
 #include "system4.h"
+#include "system4/ain.h"
 #include "queue.h"
 #include "gfx/gfx.h"
 #include "gfx/private.h"
@@ -318,13 +319,12 @@ static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 	touch_position_valid = true;
 	if (e->state == SDL_PRESSED) {
 		int x, y;
-		if (e->button == SDL_BUTTON_RIGHT)
-			touch_button = VK_RBUTTON;
-		else if (window_to_game(e->x, e->y, &x, &y))
-			touch_button = VK_LBUTTON;
+		if (window_to_game(e->x, e->y, &x, &y))
+			touch_button = sdl_to_sact_button(e->button);
 		else
 			return; // A tap on a letterbox bar must not open a menu or hit a control.
-		key_state[touch_button] = true;
+		if (touch_button)
+			key_state[touch_button] = true;
 	} else if (touch_button) {
 		key_state[touch_button] = false;
 		touch_button = 0;
@@ -742,7 +742,8 @@ void handle_events(void)
 			break;
 		case SDL_MOUSEBUTTONUP:
 		case SDL_MOUSEBUTTONDOWN:
-			if (e.button.which == SDL_TOUCH_MOUSEID) {
+			if (e.button.which == SDL_TOUCH_MOUSEID ||
+					(AIN_VERSION_GTE(ain, 14, 0) && e.button.button != SDL_BUTTON_MIDDLE)) {
 				queue_touch_button(e.button);
 			} else {
 				touch_position_valid = false;

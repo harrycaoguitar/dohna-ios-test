@@ -97,6 +97,28 @@ static float PartsEngine_Parts_GetPartsUpperLeftPosY(int parts_no, int state)
 	return PE_GetPartsUpperLeftPosY(parts_no, state);
 }
 
+static void PartsEngine_Parts_GetPartsUpperLeftPos(int parts_no, float *x, float *y, int state)
+{
+	*x = PE_GetPartsUpperLeftPosX(parts_no, state);
+	*y = PE_GetPartsUpperLeftPosY(parts_no, state);
+}
+
+#define PARTS_COLOR_CHANNEL(function, getter, channel) \
+	static int function(int parts_no) \
+	{ \
+		int rgb[3]; \
+		getter(parts_no, &rgb[0], &rgb[1], &rgb[2]); \
+		return rgb[channel]; \
+	}
+
+PARTS_COLOR_CHANNEL(PartsEngine_GetComponentAddColorR, PE_GetAddColor, 0)
+PARTS_COLOR_CHANNEL(PartsEngine_GetComponentAddColorG, PE_GetAddColor, 1)
+PARTS_COLOR_CHANNEL(PartsEngine_GetComponentAddColorB, PE_GetAddColor, 2)
+PARTS_COLOR_CHANNEL(PartsEngine_GetComponentMulColorR, PE_GetMultiplyColor, 0)
+PARTS_COLOR_CHANNEL(PartsEngine_GetComponentMulColorG, PE_GetMultiplyColor, 1)
+PARTS_COLOR_CHANNEL(PartsEngine_GetComponentMulColorB, PE_GetMultiplyColor, 2)
+#undef PARTS_COLOR_CHANNEL
+
 // Rance 9: return type changed from int to float
 static float PartsEngine_Parts_GetComponentPosX(int parts_no)
 {
@@ -123,41 +145,60 @@ static float PartsEngine_GetLayoutBoxReturnSize_float(int parts_no)
 	return PE_GetLayoutBoxReturnSize(parts_no);
 }
 
-static void PartsEngine_add_construction_process(union vm_value *ints,
+static void PartsEngine_add_construction_process(int parts_no, int state, union vm_value *ints,
 		union vm_value *floats, union vm_value *strings)
 {
 	struct parts_cp_command cmd = {
-		.type        = ints[2].i,
-		.interp_type = ints[3].i,
-		.sx          = ints[4].i,
-		.sy          = ints[5].i,
-		.sw          = ints[6].i,
-		.sh          = ints[7].i,
-		.dx          = ints[8].i,
-		.dy          = ints[9].i,
-		.dw          = ints[12].i,
-		.dh          = ints[13].i,
-		.r           = ints[14].i,
-		.g           = ints[15].i,
-		.b           = ints[16].i,
-		.a           = ints[17].i,
-		.char_space  = ints[21].i,
-		.line_space  = ints[22].i,
-		.font_type   = ints[23].i,
-		.font_size   = ints[24].i,
-		.font_r      = ints[25].i,
-		.font_g      = ints[26].i,
-		.font_b      = ints[27].i,
-		.edge_r      = ints[28].i,
-		.edge_g      = ints[29].i,
-		.edge_b      = ints[30].i,
-		.full_size   = ints[31].i,
+		.type        = ints[0].i,
+		.interp_type = ints[1].i,
+		.sx          = ints[2].i,
+		.sy          = ints[3].i,
+		.sw          = ints[4].i,
+		.sh          = ints[5].i,
+		.dx          = ints[6].i,
+		.dy          = ints[7].i,
+		.dw          = ints[10].i,
+		.dh          = ints[11].i,
+		.r           = ints[12].i,
+		.g           = ints[13].i,
+		.b           = ints[14].i,
+		.a           = ints[15].i,
+		.char_space  = ints[19].i,
+		.line_space  = ints[20].i,
+		.font_type   = ints[21].i,
+		.font_size   = ints[22].i,
+		.font_r      = ints[23].i,
+		.font_g      = ints[24].i,
+		.font_b      = ints[25].i,
+		.edge_r      = ints[26].i,
+		.edge_g      = ints[27].i,
+		.edge_b      = ints[28].i,
+		.full_size   = ints[29].i,
 		.bold_weight = floats[0].f,
 		.edge_weight = floats[1].f,
 		.text        = heap_get_string(strings[0].i),
 		.cg_name     = heap_get_string(strings[1].i),
 	};
-	PE_add_construct_process(ints[0].i, ints[1].i, &cmd);
+	PE_add_construct_process(parts_no, state, &cmd);
+}
+
+static void PartsEngine_AddPartsConstructionProcess(int parts_no, struct page **ints,
+		struct page **floats, struct page **strings, possibly_unused struct page **positions, int state)
+{
+	if (!ints || !*ints || (*ints)->nr_vars < 30 ||
+			!floats || !*floats || (*floats)->nr_vars < 2 ||
+			!strings || !*strings || (*strings)->nr_vars < 2) {
+		WARNING("Invalid construction process argument arrays");
+		return;
+	}
+	union vm_value args[30];
+	// The extended System 4.3 array inserts A2 after the second RGB
+	// triplet. Every following field (including the font size) moves.
+	int extended = (*ints)->nr_vars >= 31;
+	for (int i = 0; i < 30; i++)
+		args[i] = (*ints)->values[i + (i >= 19 ? extended : 0)];
+	PartsEngine_add_construction_process(parts_no, state, args, (*floats)->values,
+			(*strings)->values);
 }
 
 // Rance9 predates the layer functions at func_id 3-5.  Use the numbering from
@@ -390,7 +431,7 @@ static int PartsEngine_PartsFunc(int func_id, struct page **array_int,
 		REQUIRE_INTS(32);
 		REQUIRE_FLOATS(2);
 		REQUIRE_STRINGS(2);
-		PartsEngine_add_construction_process(ints, floats, strings);
+		PartsEngine_add_construction_process(ints[0].i, ints[1].i, ints + 2, floats, strings);
 		return 1;
 	case 165:  // bool InitPartsMovie(int parts_no, int width, int height, int bg_r, int bg_g, int bg_b, int state)
 		REQUIRE_INTS(8);
@@ -409,8 +450,6 @@ static int PartsEngine_PartsFunc(int func_id, struct page **array_int,
 
 HLL_WARN_UNIMPLEMENTED(, void, PartsEngine, StopSoundWithoutSystemSound);
 
-static int PartsEngine_GetControllerIndex(int id) { return id; }
-static int PartsEngine_GetControllerID(int index) { return index; }
 static bool PartsEngine_ReadActivityFile(struct string *name, struct string *filename, bool edit)
 {
 	(void)edit;
@@ -730,6 +769,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(SetNumeralCG, PE_SetNumeralCG),
 	    HLL_EXPORT(SetNumeralLinkedCGNumberWidthWidthList, PE_SetNumeralLinkedCGNumberWidthWidthList),
 	    HLL_TODO_EXPORT(SetNumeralFont, PartsEngine_SetNumeralFont),
+	    HLL_EXPORT(SetNumeralShowType, PE_SetNumeralShowType),
 	    HLL_EXPORT(SetNumeralNumber, PE_SetNumeralNumber),
 	    HLL_EXPORT(SetNumeralShowComma, PE_SetNumeralShowComma),
 	    HLL_EXPORT(SetNumeralSpace, PE_SetNumeralSpace),
@@ -833,8 +873,9 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(IsMotion, PE_IsMotion),
 	    HLL_EXPORT(SeekEndMotion, PE_SeekEndMotion),
 	    HLL_EXPORT(UpdateMotionTime, PE_UpdateMotionTime),
-	    HLL_EXPORT(BeginInput, PE_BeginInput),
-	    HLL_EXPORT(EndInput, PE_EndInput),
+	    HLL_EXPORT(BeginInput, PE_BeginInputScope),
+	    HLL_EXPORT(SaveThumbnail, PE_save_thumbnail_width),
+	    HLL_EXPORT(EndInput, PE_EndInputScope),
 	    HLL_EXPORT(SetEnableInput, PE_SetEnableInput),
 	    HLL_EXPORT(IsEnableInput, PE_IsEnableInput),
 	    HLL_EXPORT(SetEnableInputProcess, PE_SetEnableInputProcess),
@@ -870,8 +911,8 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(RemoveController, PE_RemoveController),
 	    HLL_EXPORT(SetActiveController, PE_set_active_controller),
 	    HLL_EXPORT(GetActiveController, PE_get_active_controller),
-	    HLL_EXPORT(GetControllerIndex, PartsEngine_GetControllerIndex),
-	    HLL_EXPORT(GetControllerID, PartsEngine_GetControllerID),
+	    HLL_EXPORT(GetControllerIndex, PE_get_controller_index),
+	    HLL_EXPORT(GetControllerID, PE_get_controller_id),
 	    HLL_EXPORT(GetControllerLength, PE_get_nr_controllers),
 	    HLL_EXPORT(GetSystemOverlayController, PE_get_system_controller),
 	    HLL_EXPORT(IsExistActivity, PE_activity_is_loaded),
@@ -921,6 +962,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(GetComponentPosX, PartsEngine_Parts_GetComponentPosX),
 	    HLL_EXPORT(GetComponentPosY, PartsEngine_GetComponentPosY),
 	    HLL_EXPORT(GetComponentPosZ, PE_GetPartsZ),
+	    HLL_EXPORT(Parts_GetPartsUpperLeftPos, PartsEngine_Parts_GetPartsUpperLeftPos),
 	    HLL_EXPORT(Parts_GetPartsUpperLeftPosX, PartsEngine_Parts_GetPartsUpperLeftPosX),
 	    HLL_EXPORT(Parts_GetPartsUpperLeftPosY, PartsEngine_Parts_GetPartsUpperLeftPosY),
 	    HLL_EXPORT(SetComponentOriginPosMode, PE_SetPartsOriginPosMode),
@@ -953,13 +995,13 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(SetComponentAlpha, PE_SetAlpha),
 	    HLL_EXPORT(GetComponentAlpha, PE_GetPartsAlpha),
 	    HLL_EXPORT(SetComponentAddColor, PE_SetAddColor),
-	    HLL_TODO_EXPORT(GetComponentAddColorR, PartsEngine_GetComponentAddColorR),
-	    HLL_TODO_EXPORT(GetComponentAddColorG, PartsEngine_GetComponentAddColorG),
-	    HLL_TODO_EXPORT(GetComponentAddColorB, PartsEngine_GetComponentAddColorB),
+	    HLL_EXPORT(GetComponentAddColorR, PartsEngine_GetComponentAddColorR),
+	    HLL_EXPORT(GetComponentAddColorG, PartsEngine_GetComponentAddColorG),
+	    HLL_EXPORT(GetComponentAddColorB, PartsEngine_GetComponentAddColorB),
 	    HLL_EXPORT(SetComponentMulColor, PE_SetMultiplyColor),
-	    HLL_TODO_EXPORT(GetComponentMulColorR, PartsEngine_GetComponentMulColorR),
-	    HLL_TODO_EXPORT(GetComponentMulColorG, PartsEngine_GetComponentMulColorG),
-	    HLL_TODO_EXPORT(GetComponentMulColorB, PartsEngine_GetComponentMulColorB),
+	    HLL_EXPORT(GetComponentMulColorR, PartsEngine_GetComponentMulColorR),
+	    HLL_EXPORT(GetComponentMulColorG, PartsEngine_GetComponentMulColorG),
+	    HLL_EXPORT(GetComponentMulColorB, PartsEngine_GetComponentMulColorB),
 	    HLL_EXPORT(SetComponentDrawFilter, PE_SetPartsDrawFilter),
 	    HLL_TODO_EXPORT(GetComponentDrawFilter, PartsEngine_GetComponentDrawFilter),
 	    HLL_EXPORT(SetComponentMagX, PE_SetPartsMagX),
@@ -973,6 +1015,13 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_TODO_EXPORT(GetComponentRotateY, PartsEngine_GetComponentRotateY),
 	    HLL_EXPORT(GetComponentRotateZ, PE_GetPartsRotateZ),
 	    HLL_EXPORT(SetComponentMargin, PE_SetComponentMargin),
+	    HLL_EXPORT(SetComponentClipArea, PE_SetComponentClipArea),
+	    HLL_EXPORT(SetComponentEnableClipArea, PE_SetComponentEnableClipArea),
+	    HLL_EXPORT(IsComponentEnableClipArea, PE_IsComponentEnableClipArea),
+	    HLL_EXPORT(GetComponentClipAreaPosX, PE_GetComponentClipAreaPosX),
+	    HLL_EXPORT(GetComponentClipAreaPosY, PE_GetComponentClipAreaPosY),
+	    HLL_EXPORT(GetComponentClipAreaPosWidth, PE_GetComponentClipAreaPosWidth),
+	    HLL_EXPORT(GetComponentClipAreaPosHeight, PE_GetComponentClipAreaPosHeight),
 	    HLL_EXPORT(GetComponentMarginTop, PE_GetComponentMarginTop),
 	    HLL_EXPORT(GetComponentMarginBottom, PE_GetComponentMarginBottom),
 	    HLL_EXPORT(GetComponentMarginLeft, PE_GetComponentMarginLeft),
@@ -1161,6 +1210,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(Parts_SetLoopCG, PE_SetLoopCG),
 	    HLL_EXPORT(Parts_SetLoopCGSurfaceArea, PE_SetLoopCGSurfaceArea),
 	    HLL_EXPORT(Parts_SetText, PE_SetText),
+	    HLL_EXPORT(GetTextPartsText, PE_GetText),
 	    HLL_EXPORT(Parts_AddPartsText, PE_AddPartsText),
 	    HLL_TODO_EXPORT(Parts_DeletePartsTopTextLine, PartsEngine_Parts_DeletePartsTopTextLine),
 	    HLL_EXPORT(Parts_SetPartsTextSurfaceArea, PE_SetPartsTextSurfaceArea),
@@ -1188,6 +1238,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(Parts_SetNumeralLinkedCGNumberWidthWidthList, PE_SetNumeralLinkedCGNumberWidthWidthList),
 	    HLL_TODO_EXPORT(Parts_SetNumeralFont, PartsEngine_Parts_SetNumeralFont),
 	    HLL_EXPORT(Parts_SetNumeralNumber, PE_SetNumeralNumber),
+	    HLL_EXPORT(Parts_GetNumeralNumber, PE_GetNumeralNumber),
 	    HLL_EXPORT(Parts_SetNumeralShowComma, PE_SetNumeralShowComma),
 	    HLL_EXPORT(Parts_SetNumeralSpace, PE_SetNumeralSpace),
 	    HLL_EXPORT(Parts_SetNumeralLength, PE_SetNumeralLength),
@@ -1228,6 +1279,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_TODO_EXPORT(Parts_AddMulFilterToPartsConstructionProcess, PartsEngine_Parts_AddMulFilterToPartsConstructionProcess),
 	    HLL_TODO_EXPORT(Parts_AddDrawLineToPartsConstructionProcess, PartsEngine_Parts_AddDrawLineToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_BuildPartsConstructionProcess, PE_BuildPartsConstructionProcess),
+	    HLL_EXPORT(AddPartsConstructionProcess, PartsEngine_AddPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddDrawTextToPartsConstructionProcess, PE_AddDrawTextToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddCopyTextToPartsConstructionProcess, PE_AddCopyTextToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_SetPartsConstructionSurfaceArea, PE_SetPartsConstructionSurfaceArea),
@@ -1340,6 +1392,11 @@ static void PartsEngine_PreLink(void)
 	struct ain_hll_function *fun;
 	int libno = ain_get_library(ain, "PartsEngine");
 	assert(libno >= 0);
+
+	fun = get_fun(libno, "SetNumeralFont");
+	if (fun && fun->nr_arguments == 12 && fun->return_type.data == AIN_VOID &&
+			fun->arguments[6].type.data == AIN_FLOAT && fun->arguments[10].type.data == AIN_FLOAT)
+		static_library_replace(&lib_PartsEngine, "SetNumeralFont", PE_SetNumeralFont);
 
 	fun = get_fun(libno, "AddDrawCutCGToPartsConstructionProcess");
 	if (fun && fun->nr_arguments == 12) {

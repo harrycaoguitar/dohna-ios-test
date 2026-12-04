@@ -27,5 +27,8 @@ cJSON *load_json(const char *filename);
 int save_globals(const char *keyname, const char *filename, const char *group_name, int *n);
 int load_globals(const char *keyname, const char *filename, const char *group_name, int *n);
 int delete_save_file(const char *filename);
+bool struct_save_file(const char *filename, const struct page *roots, bool save_folder, bool load);
+bool struct_save_comment(const char *filename, bool save_folder, const struct string *comment);
+struct string *struct_load_comment(const char *filename, bool save_folder);
 
 #endif /* SYSTEM4_SAVEDATA_H */

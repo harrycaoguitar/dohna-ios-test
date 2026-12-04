@@ -60,13 +60,6 @@ struct string *parts_text_get(struct parts_text *t)
 	return s;
 }
 
-static Point text_style_offset(struct text_style *ts)
-{
-	int x = max(ts->bold_width, ts->edge_left) * ts->scale_x;
-	int y = max(ts->bold_width, ts->edge_up);
-	return (Point){x,y};
-}
-
 static const char *parts_text_append_char(struct parts_text *t, const char *str)
 {
 	if (*str == '\n') {
@@ -82,12 +75,15 @@ static const char *parts_text_append_char(struct parts_text *t, const char *str)
 			sizeof(struct parts_text_char));
 	struct parts_text_char *ch = &line->chars[line->nr_chars++];
 
-	ch->off = text_style_offset(&t->ts);
 	int len = extract_sjis_char(str, ch->ch);
-	int width = gfx_size_char(&t->ts, ch->ch);
-	int height = text_style_height(&t->ts);
-	gfx_init_texture_rgba(&ch->t, width, height, (SDL_Color){0,0,0,0});
-	ch->advance = ceilf(gfx_render_textf(&ch->t, 0, 0, ch->ch, &t->ts, false));
+	// Ink can extend outside the advance, especially for Latin capitals
+	// or outlined text. Padding the raster must not move the layout origin.
+	int pad = 1 + ceilf(max(t->ts.bold_width, text_style_edge_width(&t->ts)));
+	int width = max(1, (int)ceilf(gfx_size_char_extent(&t->ts, ch->ch)));
+	int height = max(1, (int)ceilf(text_style_height(&t->ts)));
+	ch->off = (Point){ pad, pad };
+	gfx_init_texture_rgba(&ch->t, width + 2 * pad, height + 2 * pad, (SDL_Color){0,0,0,0});
+	ch->advance = gfx_render_textf(&ch->t, pad, pad, ch->ch, &t->ts, false);
 	line->width += ch->advance;
 	line->height = max(line->height, height);
 	return str + len;
@@ -115,9 +111,6 @@ void parts_text_append(struct parts *parts, struct parts_text *t, struct string 
 		height += t->lines[i].height;
 	}
 	int width = ceilf(f_width);
-	if (!width || !height)
-		return;
-
 	parts_set_dims(parts, &t->common, width, height);
 }
 
@@ -156,6 +149,7 @@ static void parts_text_clear(struct parts *parts, int state)
 	text->nr_lines = 0;
 	text->cursor.x = 0;
 	text->cursor.y = 0;
+	parts_set_dims(parts, &text->common, 0, 0);
 }
 
 bool PE_SetText(int parts_no, struct string *text, int state)
@@ -171,10 +165,10 @@ bool PE_SetText(int parts_no, struct string *text, int state)
 
 struct string *PE_GetText(int parts_no, int state)
 {
-	if (!parts_state_valid(--state))
-		return NULL;
-
-	return parts_text_get(parts_get_text(parts_get(parts_no), state));
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || !parts_state_valid(--state) || parts->sprites[state].type != PARTS_SPRITE_TEXT)
+		return string_ref(&EMPTY_STRING);
+	return parts_text_get(&parts->sprites[state].text);
 }
 
 bool PE_AddPartsText(int parts_no, struct string *text, int state)

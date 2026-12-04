@@ -25,7 +25,7 @@
 #include "parts_internal.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 9
+#define CURRENT_SAVE_VERSION 11
 
 // Old save data can store a layout box as this sprite type.
 #define LEGACY_SPRITE_LAYOUTBOX 12
@@ -156,10 +156,16 @@ static void save_parts_numeral(struct iarray_writer *w, struct parts_numeral *nu
 	iarray_write(w, num->show_comma);
 	iarray_write(w, num->length);
 	iarray_write(w, num->font_no);
+	iarray_write(w, num->render_font);
+	if (num->render_font) {
+		iarray_write(w, num->full_width);
+		iarray_write(w, num->zero_pad);
+		iarray_write_text_style(w, &num->ts);
+	}
 }
 
 static void load_parts_numeral(struct iarray_reader *r, struct parts *parts,
-		struct parts_numeral *num)
+		struct parts_numeral *num, int version)
 {
 	num->have_num = iarray_read(r);
 	num->num = iarray_read(r);
@@ -167,6 +173,11 @@ static void load_parts_numeral(struct iarray_reader *r, struct parts *parts,
 	num->show_comma = iarray_read(r);
 	num->length = iarray_read(r);
 	num->font_no = iarray_read(r);
+	if (version >= 11 && (num->render_font = iarray_read(r))) {
+		num->full_width = iarray_read(r);
+		num->zero_pad = iarray_read(r);
+		iarray_read_text_style(r, &num->ts);
+	}
 
 	if (num->have_num)
 		parts_numeral_set_number(parts, num, num->num);
@@ -176,13 +187,15 @@ static void save_parts_gauge(struct iarray_writer *w, struct parts_gauge *gauge)
 {
 	iarray_write(w, gauge->cg_no);
 	iarray_write_float(w, gauge->rate);
+	iarray_write(w, gauge->reverse);
 }
 
 static void load_parts_gauge(struct iarray_reader *r, struct parts *parts,
-		struct parts_gauge *gauge, bool vert)
+		struct parts_gauge *gauge, bool vert, int version)
 {
 	gauge->cg_no = iarray_read(r);
 	gauge->rate = iarray_read_float(r);
+	gauge->reverse = version >= 10 && iarray_read(r);
 
 	if (gauge->cg_no >= 0)
 		parts_gauge_set_cg_by_index(parts, gauge, gauge->cg_no);
@@ -500,13 +513,13 @@ static void load_parts_sprite(struct iarray_reader *r, struct parts *parts,
 		load_parts_animation(r, parts, &sprite->anim);
 		break;
 	case PARTS_SPRITE_NUMERAL:
-		load_parts_numeral(r, parts, &sprite->num);
+		load_parts_numeral(r, parts, &sprite->num, version);
 		break;
 	case PARTS_SPRITE_HGAUGE:
-		load_parts_gauge(r, parts, &sprite->gauge, false);
+		load_parts_gauge(r, parts, &sprite->gauge, false, version);
 		break;
 	case PARTS_SPRITE_VGAUGE:
-		load_parts_gauge(r, parts, &sprite->gauge, true);
+		load_parts_gauge(r, parts, &sprite->gauge, true, version);
 		break;
 	case PARTS_SPRITE_CONSTRUCTION_PROCESS:
 		load_parts_construction_process(r, parts, &sprite->cproc, version);
@@ -801,6 +814,9 @@ static void save_parts(struct iarray_writer *w, struct parts *parts)
 	iarray_write_at(w, motion_count_pos, motion_count);
 	iarray_write(w, parts->checkbox_show_link);
 	save_parts_widget(w, parts);
+	iarray_write(w, parts->clip_enabled);
+	iarray_write_rectangle(w, &parts->clip_area);
+	iarray_write(w, parts->raw_component_type);
 }
 
 static void load_parts(struct iarray_reader *r, int version)
@@ -853,6 +869,11 @@ static void load_parts(struct iarray_reader *r, int version)
 		parts->checkbox_show_link = iarray_read(r);
 		load_parts_widget(r, parts);
 	}
+	if (version >= 11) {
+		parts->clip_enabled = iarray_read(r);
+		iarray_read_rectangle(r, &parts->clip_area);
+		parts->raw_component_type = iarray_read(r);
+	}
 
 	parts_list_resort(parts);
 	parts_component_dirty(parts);
@@ -900,6 +921,8 @@ static bool parts_engine_save(struct page **buffer, bool save_hidden)
 
 	iarray_write(&w, ctrl_stack.active);
 	iarray_write(&w, ctrl_stack.nr_controllers);
+	for (int i = 0; i < ctrl_stack.nr_controllers; i++)
+		iarray_write(&w, ctrl_stack.order[i]);
 
 	unsigned count_pos = iarray_writer_pos(&w);
 	iarray_write(&w, 0); // size of parts list
@@ -961,8 +984,17 @@ bool PE_Load(struct page **buffer)
 		load_numeral_fonts(&r);
 
 	if (version > 3 || (version == 3 && parts_multi_controller)) {
-		ctrl_stack.active = iarray_read(&r);
-		ctrl_stack.nr_controllers = iarray_read(&r);
+		int active = iarray_read(&r);
+		int count = iarray_read(&r);
+		if (count < 1 || count > PARTS_CONTROLLER_STACK_MAX)
+			return false;
+		int order[PARTS_CONTROLLER_STACK_MAX];
+		if (version >= 10) {
+			for (int i = 0; i < count; i++)
+				order[i] = iarray_read(&r);
+		}
+		if (!parts_set_controller_order(active, version >= 10 ? order : NULL, count))
+			return false;
 	}
 
 	int nr_parts = iarray_read(&r);

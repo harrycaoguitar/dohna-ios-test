@@ -29,6 +29,7 @@
 #include "sprite.h"
 #include "parts.h"
 #include "parts_internal.h"
+#include "transform.h"
 #include "reign.h"
 
 struct parts_list parts_list = TAILQ_HEAD_INITIALIZER(parts_list);
@@ -103,7 +104,8 @@ static int parts_get_sp_z(struct parts *parts)
 	if (!parts_multi_controller)
 		return parts->global.z;
 	// The system overlay controller sorts above any in-stack controller.
-	return parts->controller_no;
+	return parts->controller_no == PARTS_CONTROLLER_SYSTEM_OVERLAY
+		? PARTS_CONTROLLER_SYSTEM_OVERLAY : PE_get_controller_index(parts->controller_no);
 }
 
 static int parts_get_sp_z2(struct parts *parts)
@@ -262,6 +264,7 @@ void parts_sprite_reset(struct parts_sprite *sprite, enum parts_sprite_type type
 	case PARTS_SPRITE_NUMERAL:
 		sprite->num.length = 1;
 		sprite->num.font_no = -1;
+		sprite->num.ts = default_text_style;
 		break;
 	case PARTS_SPRITE_CONSTRUCTION_PROCESS:
 		TAILQ_INIT(&sprite->cproc.ops);
@@ -300,6 +303,81 @@ bool parts_is_visible(struct parts *parts)
 			return false;
 	}
 	return true;
+}
+
+bool parts_get_clip_rect(const struct parts *parts, Rectangle *rect)
+{
+	bool clipped = false;
+	for (const struct parts *p = parts; p; p = p->parent) {
+		if (!p->clip_enabled)
+			continue;
+		Rectangle area = p->clip_area;
+		if (AIN_VERSION_GTE(ain, 14, 0)) {
+			mat4 transform;
+			parts_world_transform(p, transform);
+			float min_x = INFINITY, min_y = INFINITY;
+			float max_x = -INFINITY, max_y = -INFINITY;
+			for (int i = 0; i < 4; i++) {
+				vec4 point = {area.x + (i & 1 ? area.w : 0),
+					area.y + (i & 2 ? area.h : 0), 0, 1};
+				glm_mat4_mulv(transform, point, point);
+				min_x = fminf(min_x, point[0]); max_x = fmaxf(max_x, point[0]);
+				min_y = fminf(min_y, point[1]); max_y = fmaxf(max_y, point[1]);
+			}
+			area = (Rectangle){floorf(min_x), floorf(min_y),
+				ceilf(max_x) - floorf(min_x), ceilf(max_y) - floorf(min_y)};
+		} else {
+			area.x += p->global.pos.x;
+			area.y += p->global.pos.y;
+		}
+		if (!clipped) {
+			*rect = area;
+			clipped = true;
+		} else if (!SDL_IntersectRect(rect, &area, rect)) {
+			*rect = (Rectangle){0};
+			break;
+		}
+	}
+	return clipped;
+}
+
+void PE_SetComponentClipArea(int parts_no, int x, int y, int w, int h)
+{
+	struct parts *p = parts_get(parts_no);
+	p->clip_area = (Rectangle){ x, y, w, h };
+	parts_dirty(p);
+}
+
+void PE_SetComponentEnableClipArea(int parts_no, bool enabled)
+{
+	struct parts *p = parts_get(parts_no);
+	p->clip_enabled = enabled;
+	parts_dirty(p);
+}
+
+bool PE_IsComponentEnableClipArea(int parts_no)
+{
+	return parts_get(parts_no)->clip_enabled;
+}
+
+int PE_GetComponentClipAreaPosX(int parts_no)
+{
+	return parts_get(parts_no)->clip_area.x;
+}
+
+int PE_GetComponentClipAreaPosY(int parts_no)
+{
+	return parts_get(parts_no)->clip_area.y;
+}
+
+int PE_GetComponentClipAreaPosWidth(int parts_no)
+{
+	return parts_get(parts_no)->clip_area.w;
+}
+
+int PE_GetComponentClipAreaPosHeight(int parts_no)
+{
+	return parts_get(parts_no)->clip_area.h;
 }
 
 // If the parts is a widget, the parts stops being a widget.
@@ -410,13 +488,42 @@ void parts_recalculate_hitbox(struct parts *parts)
 	}
 }
 
+void parts_world_transform(const struct parts *parts, mat4 transform)
+{
+	if (AIN_VERSION_GTE(ain, 14, 0)) {
+		if (parts->parent)
+			parts_world_transform(parts->parent, transform);
+		else {
+			glm_mat4_identity(transform);
+			glm_translate(transform, (vec3){root_params.pos.x, root_params.pos.y, 0});
+		}
+		parts_transform_append(transform, parts->local.pos.x, parts->local.pos.y,
+			parts->local.rotation.x, parts->local.rotation.y, parts->local.rotation.z,
+			parts->local.scale.x, parts->local.scale.y);
+	} else {
+		glm_mat4_identity(transform);
+		parts_transform_append(transform, parts->global.pos.x, parts->global.pos.y,
+			parts->global.rotation.x, parts->global.rotation.y, parts->local.rotation.z,
+			parts->global.scale.x, parts->global.scale.y);
+	}
+}
+
+static void parts_calculate_global_pos(struct parts *parts, Point parent_pos)
+{
+	if (AIN_VERSION_GTE(ain, 14, 0)) {
+		mat4 transform;
+		parts_world_transform(parts, transform);
+		parts->global.pos = (Point){lroundf(transform[3][0]), lroundf(transform[3][1])};
+	} else {
+		parts->global.pos = (Point){
+			parent_pos.x + parts->local.pos.x, parent_pos.y + parts->local.pos.y
+		};
+	}
+}
+
 static void parts_update_global_pos(struct parts *parts, Point parent_pos)
 {
-	parts->global.pos = (Point) {
-		parent_pos.x + parts->local.pos.x,
-		parent_pos.y + parts->local.pos.y
-	};
-
+	parts_calculate_global_pos(parts, parent_pos);
 	struct parts *child;
 	PARTS_FOREACH_CHILD(child, parts) {
 		parts_update_global_pos(child, parts->global.pos);
@@ -437,7 +544,8 @@ void parts_set_global_pos(Point pos)
 	root_params.pos = pos;
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
-		parts_update_global_pos(parts, root_params.pos);
+		if (!parts->parent)
+			parts_update_global_pos(parts, root_params.pos);
 	}
 	parts_engine_dirty();
 }
@@ -568,6 +676,8 @@ void parts_set_scale_x(struct parts *parts, float mag)
 	parts->local.scale.x = mag;
 	parts_recalculate_hitbox(parts);
 	parts_update_global_scale_x(parts, parts->parent ? parts->parent->global.scale.x : 1.0f);
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		parts_update_global_pos(parts, (Point){0});
 	parts_dirty(parts);
 }
 
@@ -586,6 +696,8 @@ void parts_set_scale_y(struct parts *parts, float mag)
 	parts->local.scale.y = mag;
 	parts_recalculate_hitbox(parts);
 	parts_update_global_scale_y(parts, parts->parent ? parts->parent->global.scale.y : 1.0f);
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		parts_update_global_pos(parts, (Point){0});
 	parts_dirty(parts);
 }
 
@@ -603,6 +715,8 @@ void parts_set_rotation_x(struct parts *parts, float rot)
 {
 	parts->local.rotation.x = rot;
 	parts_update_global_rotate_x(parts, parts->parent ? parts->parent->global.rotation.x : 0.0f);
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		parts_update_global_pos(parts, (Point){0});
 	parts_dirty(parts);
 }
 
@@ -620,6 +734,8 @@ void parts_set_rotation_y(struct parts *parts, float rot)
 {
 	parts->local.rotation.y = rot;
 	parts_update_global_rotate_y(parts, parts->parent ? parts->parent->global.rotation.y : 0.0f);
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		parts_update_global_pos(parts, (Point){0});
 	parts_dirty(parts);
 }
 
@@ -637,6 +753,8 @@ void parts_set_rotation_z(struct parts *parts, float rot)
 {
 	parts->local.rotation.z = rot;
 	parts_update_global_rotate_z(parts, parts->parent ? parts->parent->global.rotation.z : 0.0f);
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		parts_update_global_pos(parts, (Point){0});
 	parts_dirty(parts);
 }
 
@@ -820,6 +938,42 @@ static int parts_load_numeral_font_combined(int cg_no, int w[12])
 
 static bool parts_numeral_update(struct parts *parts, struct parts_numeral *num)
 {
+	if (num->have_num && num->render_font) {
+		char number[16], text[64];
+		snprintf(number, sizeof(number), "%d", num->num);
+		const char *digits = number + (number[0] == '-');
+		int count = strlen(digits);
+		int length = num->zero_pad ? max(count, min(num->length, 20)) : count;
+		char *out = text;
+		if (number[0] == '-') {
+			if (num->full_width)
+				*out++ = '\xa3';
+			*out++ = num->full_width ? '\xad' : '-';
+		}
+		for (int i = 0; i < length; i++) {
+			if (i && num->show_comma && (length - i) % 3 == 0) {
+				if (num->full_width)
+					*out++ = '\xa3';
+				*out++ = num->full_width ? '\xac' : ',';
+			}
+			int index = i - (length - count);
+			char digit = index < 0 ? '0' : digits[index];
+			if (num->full_width)
+				*out++ = '\xa3';
+			*out++ = num->full_width ? (char)(0xb0 + digit - '0') : digit;
+		}
+		*out = 0;
+		num->ts.font_spacing = num->space;
+		int pad = (int)ceilf(max(text_style_edge_width(&num->ts), num->ts.bold_width));
+		int w = max(1, (int)ceilf(gfx_size_text(&num->ts, text)) + 2 * pad);
+		int h = max(1, (int)ceilf(num->ts.size) + 2 * pad);
+		gfx_delete_texture(&num->common.texture);
+		gfx_init_texture_blank(&num->common.texture, w, h);
+		gfx_render_text(&num->common.texture, pad, pad, text, &num->ts, false);
+		parts_set_dims(parts, &num->common, w, h);
+		parts_dirty(parts);
+		return true;
+	}
 	// XXX: don't generate texture if number hasn't been set yet
 	if (!num->have_num || num->font_no < 0)
 		return true;
@@ -887,6 +1041,9 @@ static bool parts_numeral_update(struct parts *parts, struct parts_numeral *num)
 
 bool parts_numeral_set_number(struct parts *parts, struct parts_numeral *num, int n)
 {
+	if (num->render_font && num->have_num && num->num == n &&
+			num->common.texture.handle)
+		return true;
 	num->have_num = true;
 	num->num = n;
 	return parts_numeral_update(parts, num);
@@ -913,6 +1070,7 @@ void parts_set_surface_area(struct parts *parts, struct parts_common *common, in
 		return;
 	common->surface_area = (Rectangle) { x, y, w, h };
 	parts_common_recalculate_hitbox(parts, common);
+	parts_dirty(parts);
 }
 
 static bool parts_animation_update(struct parts_animation *anim, int passed_time)
@@ -1097,6 +1255,8 @@ static void parts_update_component(struct parts *parts)
 {
 	parts_combine_params(parts->parent ? &parts->parent->global : &root_params,
 			&parts->local, &parts->global);
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		parts_calculate_global_pos(parts, (Point){0});
 	if (parts_get_sp_z(parts) != parts->sp.z
 			|| parts_get_sp_z2(parts) != parts->sp.z2) {
 		parts_list_resort(parts);
@@ -1514,9 +1674,13 @@ void parts_hgauge_set_rate(struct parts *parts, struct parts_gauge *g, float rat
 		WARNING("HGauge texture uninitialized");
 		return;
 	}
+	rate = fminf(1.0f, fmaxf(0.0f, rate));
 	int pixels = rate * g->cg.w;
-	gfx_copy_with_alpha_map(&g->common.texture, 0, 0, &g->cg, 0, 0, pixels, g->cg.h);
-	gfx_fill_amap(&g->common.texture, pixels, 0, g->cg.w - pixels, g->cg.h, 0);
+	int x = g->reverse ? g->cg.w - pixels : 0;
+	if (pixels > 0)
+		gfx_copy_with_alpha_map(&g->common.texture, x, 0, &g->cg, x, 0, pixels, g->cg.h);
+	if (pixels < g->cg.w)
+		gfx_fill_amap(&g->common.texture, g->reverse ? 0 : pixels, 0, g->cg.w - pixels, g->cg.h, 0);
 	parts_dirty(parts);
 	g->rate = rate;
 }
@@ -1527,9 +1691,13 @@ void parts_vgauge_set_rate(struct parts *parts, struct parts_gauge *g, float rat
 		WARNING("VGauge texture uninitialized");
 		return;
 	}
+	rate = fminf(1.0f, fmaxf(0.0f, rate));
 	int pixels = rate * g->cg.h;
-	gfx_copy_with_alpha_map(&g->common.texture, 0, pixels, &g->cg, 0, pixels, g->cg.w, g->cg.h - pixels);
-	gfx_fill_amap(&g->common.texture, 0, 0, g->cg.w, pixels, 0);
+	int y = g->reverse ? 0 : g->cg.h - pixels;
+	if (pixels > 0)
+		gfx_copy_with_alpha_map(&g->common.texture, 0, y, &g->cg, 0, y, g->cg.w, pixels);
+	if (pixels < g->cg.h)
+		gfx_fill_amap(&g->common.texture, 0, g->reverse ? pixels : 0, g->cg.w, g->cg.h - pixels, 0);
 	parts_dirty(parts);
 	g->rate = rate;
 }
@@ -1588,6 +1756,42 @@ bool PE_SetVGaugeSurfaceArea(int parts_no, int x, int y, int w, int h, int state
 	return true;
 }
 
+void PE_SetNumeralShowType(int parts_no, int type, int state)
+{
+	if (!parts_state_valid(--state))
+		return;
+	struct parts *p = parts_get(parts_no);
+	struct parts_numeral *n = parts_get_numeral(p, state);
+	if (n->render_font == (type == 2))
+		return;
+	n->render_font = type == 2;
+	if (!n->render_font && n->font_no < 0) {
+		gfx_delete_texture(&n->common.texture);
+		parts_set_dims(p, &n->common, 0, 0);
+		parts_dirty(p);
+	} else {
+		parts_numeral_update(p, n);
+	}
+}
+
+void PE_SetNumeralFont(int parts_no, int face, int size, int r, int g, int b,
+		float bold, int er, int eg, int eb, float edge, int state)
+{
+	if (!parts_state_valid(--state))
+		return;
+	struct parts *p = parts_get(parts_no);
+	struct parts_numeral *n = parts_get_numeral(p, state);
+	n->ts = default_text_style;
+	n->ts.face = face;
+	n->ts.size = max(1, size);
+	n->ts.bold_width = max(0, bold);
+	n->ts.color = (SDL_Color){r, g, b, 255};
+	n->ts.edge_color = (SDL_Color){er, eg, eb, 255};
+	text_style_set_edge_width(&n->ts, max(0, edge));
+	if (n->render_font)
+		parts_numeral_update(p, n);
+}
+
 bool PE_SetNumeralCG(int parts_no, struct string *cg_name, int state)
 {
 	if (!parts_state_valid(--state))
@@ -1638,6 +1842,16 @@ bool PE_SetNumeralLinkedCGNumberWidthWidthList(int parts_no, struct string *cg_n
 	struct parts_numeral *n = parts_get_numeral(parts_get(parts_no), state);
 	n->font_no = parts_load_numeral_font_combined(no, w);
 	return true;
+}
+
+int PE_GetNumeralNumber(int parts_no, int state)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || !parts_state_valid(--state))
+		return 0;
+	struct parts_sprite *sprite = &parts->sprites[state];
+	return sprite->type == PARTS_SPRITE_NUMERAL && sprite->num.have_num
+		? sprite->num.num : 0;
 }
 
 bool PE_SetNumeralNumber(int parts_no, int n, int state)
@@ -1738,8 +1952,7 @@ void PE_ReleaseAllWithoutSystem(struct page **erase_number_list)
 	}
 
 	// Drop all normal controllers and add a fresh default one.
-	ctrl_stack.nr_controllers = 0;
-	PE_AddController(-1);
+	ctrl_stack_init();
 }
 
 void PE_SetPos(int parts_no, int x, int y)
@@ -2034,14 +2247,10 @@ bool PE_SetThumbnailMode(bool mode)
 	return true;
 }
 
-bool PE_save_thumbnail(struct string *filename, int reduction_factor)
+static bool save_thumbnail(struct string *filename, Texture *src, int w, int h)
 {
-	if (reduction_factor < 1)
-		reduction_factor = 1;
-
-	Texture *src = gfx_main_surface();
-	int w = src->w / reduction_factor;
-	int h = src->h / reduction_factor;
+	if (w <= 0 || h <= 0 || !filename->size || !src->handle)
+		return false;
 
 	// Downscale by repeatedly halving until we are within a factor of two of
 	// the target size, then do the final stretch. This avoids the aliasing
@@ -2070,6 +2279,23 @@ bool PE_save_thumbnail(struct string *filename, int reduction_factor)
 	free(path);
 	gfx_delete_texture(&dst);
 	return !!r;
+}
+
+bool PE_save_thumbnail(struct string *filename, int reduction_factor)
+{
+	Texture *src = gfx_main_surface();
+	int factor = max(1, reduction_factor);
+	return save_thumbnail(filename, src, src->w / factor, src->h / factor);
+}
+
+bool PE_save_thumbnail_width(struct string *filename, int width)
+{
+	Texture *src = gfx_main_surface();
+	if (width <= 0 || src->w <= 0)
+		return false;
+	int w = min(width, src->w);
+	int h = max(1, (int)((int64_t)w * src->h / src->w));
+	return save_thumbnail(filename, src, w, h);
 }
 
 void PE_SetInputState(int parts_no, int state)
@@ -2231,8 +2457,14 @@ bool PE_SetPartsRectangleDetectionSize(int parts_no, int w, int h, int state)
 
 bool PE_SetPartsCGDetectionSize(int parts_no, struct string *cg_name, int state)
 {
-	UNIMPLEMENTED("(%d, %s, %d)", parts_no, display_sjis0(cg_name->text), state);
-	return false;
+	if (!parts_state_valid(--state) || !cg_name || !cg_name->size)
+		return false;
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts)
+		return false;
+	struct parts_cg *cg = parts_get_cg(parts, state);
+	parts->raw_component_type = 27;
+	return parts_cg_set(parts, cg, cg_name);
 }
 
 int PE_GetFreeNumber(void)
@@ -2258,19 +2490,58 @@ static void ctrl_stack_init(void)
 	PE_AddController(-1);
 }
 
-// Adds a controller after the one with the specified ID and makes it active.
-// An unknown ID (including -1) uses the active controller. Only appending to
-// the stack is supported.
+int PE_get_controller_index(int id)
+{
+	return id >= 0 && id < PARTS_CONTROLLER_STACK_MAX ? ctrl_stack.index[id] - 1 : -1;
+}
+
+int PE_get_controller_id(int index)
+{
+	return index >= 0 && index < ctrl_stack.nr_controllers ? ctrl_stack.order[index] : -1;
+}
+
+bool parts_set_controller_order(int active, const int *order, int count)
+{
+	if (count < 1 || count > PARTS_CONTROLLER_STACK_MAX)
+		return false;
+	struct parts_controller_stack next = { .nr_controllers = count, .active = active };
+	for (int i = 0; i < count; i++) {
+		int id = order ? order[i] : i;
+		if (id < 0 || id >= PARTS_CONTROLLER_STACK_MAX || next.index[id])
+			return false;
+		next.order[i] = id;
+		next.index[id] = i + 1;
+	}
+	if (active != PARTS_CONTROLLER_SYSTEM_OVERLAY &&
+			(active < 0 || active >= PARTS_CONTROLLER_STACK_MAX || !next.index[active]))
+		return false;
+	ctrl_stack = next;
+	return true;
+}
+
+// Insert after an explicit controller ID, or append if there is no valid base.
 int PE_AddController(int controller_id)
 {
-	int base = controller_id >= 0 && controller_id < ctrl_stack.nr_controllers
-		? controller_id : ctrl_stack.active;
-	if (ctrl_stack.nr_controllers > 0 && base != ctrl_stack.nr_controllers - 1)
-		VM_ERROR("cannot add controller after non-top controller %d", base);
 	if (ctrl_stack.nr_controllers >= PARTS_CONTROLLER_STACK_MAX)
 		VM_ERROR("controller stack overflow");
 
-	int no = ctrl_stack.nr_controllers++;
+	int base = PE_get_controller_index(controller_id);
+	int pos = base < 0 ? ctrl_stack.nr_controllers : base + 1;
+	int no = 0;
+	while (ctrl_stack.index[no])
+		no++;
+	for (int i = ctrl_stack.nr_controllers++; i > pos; i--) {
+		ctrl_stack.order[i] = ctrl_stack.order[i - 1];
+		ctrl_stack.index[ctrl_stack.order[i]] = i + 1;
+	}
+	ctrl_stack.order[pos] = no;
+	ctrl_stack.index[no] = pos + 1;
+	// The existing parts keep their relative order; only their scene Z changes.
+	struct parts *p;
+	PARTS_LIST_FOREACH(p) {
+		if (parts_multi_controller && p->sp.z != parts_get_sp_z(p))
+			scene_set_sprite_z2(&p->sp, parts_get_sp_z(p), parts_get_sp_z2(p));
+	}
 	// A modal layer runs its own BeginInput/EndInput pair inside the
 	// caller's input loop (for example opening Config from the title).
 	ctrl_stack.saved_input[no] = PE_IsEnableInput();
@@ -2280,13 +2551,16 @@ int PE_AddController(int controller_id)
 
 // Removes the controller with the specified ID and returns the numbers of its
 // parts in `erase_number_list`. An unknown ID (including -1) uses the active
-// controller. Only popping the top controller is supported.
+// controller.
 void PE_RemoveController(struct page **erase_number_list, int controller_id)
 {
-	int ctrl_no = controller_id >= 0 && controller_id < ctrl_stack.nr_controllers
-		? controller_id : ctrl_stack.active;
-	if (ctrl_stack.nr_controllers == 0 || ctrl_no != ctrl_stack.nr_controllers - 1)
-		VM_ERROR("cannot remove non-top controller %d", ctrl_no);
+	int pos = PE_get_controller_index(controller_id);
+	int ctrl_no = pos >= 0 ? controller_id : ctrl_stack.active;
+	pos = PE_get_controller_index(ctrl_no);
+	if (pos < 0)
+		VM_ERROR("cannot remove invalid controller %d", ctrl_no);
+	bool was_active = ctrl_stack.active == ctrl_no;
+	bool was_top = pos == ctrl_stack.nr_controllers - 1;
 
 	// Collect and release parts belonging to this controller
 	struct parts *p = TAILQ_FIRST(&parts_list);
@@ -2301,11 +2575,21 @@ void PE_RemoveController(struct page **erase_number_list, int controller_id)
 	}
 
 	ctrl_stack.nr_controllers--;
+	ctrl_stack.index[ctrl_no] = 0;
+	for (int i = pos; i < ctrl_stack.nr_controllers; i++) {
+		ctrl_stack.order[i] = ctrl_stack.order[i + 1];
+		ctrl_stack.index[ctrl_stack.order[i]] = i + 1;
+	}
+	PARTS_LIST_FOREACH(p) {
+		if (parts_multi_controller && p->sp.z != parts_get_sp_z(p))
+			scene_set_sprite_z2(&p->sp, parts_get_sp_z(p), parts_get_sp_z2(p));
+	}
 	if (ctrl_stack.nr_controllers == 0) {
 		PE_AddController(-1);
 	} else {
-		ctrl_stack.active = ctrl_stack.nr_controllers - 1;
-		if (parts_multi_controller)
+		if (was_active || was_top)
+			ctrl_stack.active = ctrl_stack.order[pos > 0 ? pos - 1 : 0];
+		if (parts_multi_controller && (was_active || was_top))
 			PE_SetEnableInput(ctrl_stack.saved_input[ctrl_no]);
 	}
 }
@@ -2313,7 +2597,7 @@ void PE_RemoveController(struct page **erase_number_list, int controller_id)
 void PE_set_active_controller(int controller_no)
 {
 	if (controller_no == PARTS_CONTROLLER_SYSTEM_OVERLAY ||
-			(controller_no >= 0 && controller_no < ctrl_stack.nr_controllers))
+			PE_get_controller_index(controller_no) >= 0)
 		ctrl_stack.active = controller_no;
 	else
 		VM_ERROR("Invalid controller number: %d", controller_no);

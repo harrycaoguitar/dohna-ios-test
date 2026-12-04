@@ -24,6 +24,7 @@
 #include "input.h"
 #include "xsystem4.h"
 #include "parts_internal.h"
+#include "hit-test.h"
 
 // Evenicle's PartsEngine plays all parts sounds through this SE ID.
 #define PARTS_SE_ID 3
@@ -46,23 +47,59 @@ static bool is_dragging = false;
 static Point drag_initial_pos;
 static Point drag_start_cursor;
 static struct parts *drop_target = NULL;
+static int input_scope_depth;
+
+// A frame made by clearing the inside of a solid canvas must not
+// consume the pointer in the hole. Keep explicitly interactive
+// construction sprites on their configured hit regions.
+static bool parts_in_construct_hole(struct parts *parts, int state, float x, float y)
+{
+	struct parts_sprite *sprite = &parts->sprites[state];
+	if (sprite->type != PARTS_SPRITE_CONSTRUCTION_PROCESS ||
+			parts->type != PARTS_TYPE_SPRITE || parts->clickable || parts->draggable)
+		return false;
+	struct parts_cp_op *create = TAILQ_FIRST(&sprite->cproc.ops);
+	if (!create || create->type != PARTS_CP_CREATE)
+		return false;
+	struct parts_cp_op *clear = TAILQ_NEXT(create, entry);
+	if (!clear || TAILQ_NEXT(clear, entry) || clear->type != PARTS_CP_FILL_AMAP || clear->fill.a)
+		return false;
+	return x >= clear->fill.x && x - clear->fill.x < clear->fill.w &&
+		y >= clear->fill.y && y - clear->fill.y < clear->fill.h;
+}
 
 static bool parts_hittest(struct parts *parts, int state, Point pos)
 {
 	struct parts_common *c = &parts->sprites[state].common;
-	Rectangle hitbox = c->hitbox;
-	if (parts->parent) {
-		hitbox.x += parts->parent->global.pos.x;
-		hitbox.y += parts->parent->global.pos.y;
-	}
-	if (!SDL_PointInRect(&pos, &hitbox))
+	if (c->w <= 0 || c->h <= 0)
 		return false;
-	if (parts->pixel_decide && c->alpha_mask && c->w > 0 && c->h > 0) {
-		int px = pos.x - hitbox.x;
-		int py = pos.y - hitbox.y;
-		if (px < 0 || py < 0 || px >= c->w || py >= c->h)
-			return false;
-		size_t idx = (size_t)py * (size_t)c->w + (size_t)px;
+	Rectangle clip;
+	if (parts_get_clip_rect(parts, &clip) && !SDL_PointInRect(&pos, &clip))
+		return false;
+	mat4 transform;
+	if (!parts_sprite_transform(parts, c, transform))
+		return false;
+	float x, y;
+	if (!parts_hit_local(transform, pos.x + 0.5f, pos.y + 0.5f, &x, &y))
+		return false;
+	enum parts_sprite_type type = parts->sprites[state].type;
+	if (type != PARTS_SPRITE_TEXT && type != PARTS_SPRITE_FLAT &&
+			type != PARTS_SPRITE_FLASH && type != PARTS_SPRITE_RECT_DETECTION) {
+		if (parts->sprite_deform == 1)
+			x = c->w - x;
+		if (parts->sprite_deform == 2)
+			y = c->h - y;
+	}
+	if (!(x >= 0 && y >= 0 && x < c->w && y < c->h))
+		return false;
+	Rectangle crop = c->surface_area;
+	if ((crop.w || crop.h) && !(x >= crop.x && y >= crop.y &&
+			x - crop.x < crop.w && y - crop.y < crop.h))
+		return false;
+	if (parts_in_construct_hole(parts, state, x, y))
+		return false;
+	if (parts->pixel_decide && c->alpha_mask) {
+		size_t idx = (size_t)(int)y * (size_t)c->w + (size_t)(int)x;
 		return (c->alpha_mask[idx >> 3] & (1u << (idx & 7))) != 0;
 	}
 	return true;
@@ -167,8 +204,10 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		parts_msg_push(parts, PARTS_MSG_KEY_TRIGGER, "i", VK_LBUTTON);
 	}
 
-	// KEY_DOWN message fires every frame while held (not first frame)
-	if (prev_clicking && cur_clicking && click_down_parts == parts->no) {
+	// System 4.3 state providers listen for KeyDown, including on the only
+	// pressed frame of a short touch; KeyTrigger has a separate delegate.
+	if (cur_clicking && (prev_clicking || AIN_VERSION_GTE(ain, 14, 0))
+			&& click_down_parts == parts->no) {
 		parts_msg_push(parts, PARTS_MSG_KEY_DOWN, "i", VK_LBUTTON);
 	}
 
@@ -195,7 +234,7 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 			parts_msg_push(parts, PARTS_MSG_MOUSE_CLICK,
 					"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
 			if (parts->type == PARTS_TYPE_BUTTON && AIN_VERSION_GTE(ain, 14, 0))
-				parts_msg_push(parts, 26, "i", 0);
+				parts_msg_push(parts, PARTS_MSG_SELECTED, "i", 0);
 		}
 		parts_msg_push(parts, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
 	}
@@ -392,6 +431,23 @@ void PE_EndInput(void)
 	}
 	clicked_parts = 0;
 	drag_state_reset();
+}
+
+void PE_BeginInputScope(void)
+{
+	if (AIN_VERSION_GTE(ain, 14, 0))
+		input_scope_depth++;
+	PE_BeginInput();
+}
+
+void PE_EndInputScope(void)
+{
+	// WaitForClick can be re-entered by a callback to run another
+	// animation or scene. Its inner EndInput must not stop its caller.
+	if (AIN_VERSION_GTE(ain, 14, 0) && input_scope_depth > 0
+			&& --input_scope_depth > 0)
+		return;
+	PE_EndInput();
 }
 
 void PE_SetEnableInput(bool enable)
