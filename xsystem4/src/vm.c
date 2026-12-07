@@ -113,9 +113,24 @@ static bool consume_value_copy(int slot, int position)
 // transfers the reference already on the stack.
 static void record_owned_ref_temporary(int slot, size_t ip)
 {
-	if (ip > ain->code_size || ain->code_size - ip < 40 || !page_index_valid(slot))
+	if (ip > ain->code_size || ain->code_size - ip < 38 || !page_index_valid(slot))
 		return;
 	size_t start = ip;
+	// An HLL array return can be stored over an existing temporary using
+	// one duplicated destination pair, rather than loading it twice.
+	if (get_opcode(ip) == PUSHLOCALPAGE && get_opcode(ip + 2) == PUSH &&
+			get_opcode(ip + 8) == X_DUP && LittleEndian_getDW(ain->code, ip + 10) == 2 &&
+			get_opcode(ip + 14) == X_REF && LittleEndian_getDW(ain->code, ip + 16) == 1 &&
+			get_opcode(ip + 20) == DELETE && get_opcode(ip + 22) == X_MOV &&
+			LittleEndian_getDW(ain->code, ip + 24) == 3 &&
+			LittleEndian_getDW(ain->code, ip + 28) == 2 &&
+			get_opcode(ip + 32) == X_ASSIGN && LittleEndian_getDW(ain->code, ip + 34) == 1) {
+		owned_ref_assignment = ip + 32;
+		owned_ref_slot = slot;
+		return;
+	}
+	if (ain->code_size - ip < 40)
+		return;
 	const enum opcode pattern[] = {
 		PUSHLOCALPAGE, PUSH, X_REF, DELETE, PUSHLOCALPAGE, PUSH, X_MOV, X_ASSIGN
 	};
@@ -451,6 +466,9 @@ static int alloc_scenario_page(const char *fname)
 static void set_struct_page(int slot)
 {
 	call_stack[call_stack_ptr-1].struct_page = slot;
+	struct page *locals = heap[call_stack[call_stack_ptr-1].page_slot].page;
+	locals->local.struct_ptr = slot;
+	locals->local.receiver_seq = heap_get_seq(slot);
 	// Keep `this` alive during the call (from Rance9 onwards).
 	if (AIN_VERSION_GTE(ain, 6, 1))
 		heap_ref(slot);
@@ -575,7 +593,6 @@ static void method_call(int fno, int return_address)
 	function_call(fno, return_address);
 	int struct_page = stack_pop().i;
 	set_struct_page(struct_page);
-	heap[call_stack[call_stack_ptr-1].page_slot].page->local.struct_ptr = struct_page;
 	call_entry_sp[call_stack_ptr - 1] = stack_ptr;
 }
 
@@ -635,13 +652,13 @@ static void delegate_call(int dg_no, int return_address)
 		for (int i = 0; i < nr_arg_slots; i++) {
 			union vm_value arg = stack_peek((nr_arg_slots + 1) - i);
 			const struct ain_type *type = &dg->variables[i].type;
-			bool scalar_ref = AIN_VERSION_GTE(ain, 14, 0) && type->data == AIN_WRAP &&
-				type->array_type && (type->array_type->data == AIN_INT ||
-				type->array_type->data == AIN_BOOL || type->array_type->data == AIN_FLOAT ||
-				type->array_type->data == AIN_LONG_INT);
-			// ref scalar arguments borrow (page, offset). The callback never
-			// owns the caller's local frame and does not delete it on return.
-			heap[slot].page->values[i] = scalar_ref ? arg : vm_copy(arg, type->data);
+			bool borrowed_ref = AIN_VERSION_GTE(ain, 14, 0) &&
+				(type->data == AIN_WRAP || type->data == AIN_IFACE ||
+				 type->data == AIN_IFACE_WRAP);
+			// Like a direct call, a v14 reference parameter borrows its
+			// argument. Retaining it here leaks once per callback because
+			// parameter cleanup intentionally leaves borrowed references alone.
+			heap[slot].page->values[i] = borrowed_ref ? arg : vm_copy(arg, type->data);
 		}
 
 		if (is_local_page_slot(obj)) {
@@ -654,7 +671,6 @@ static void delegate_call(int dg_no, int return_address)
 				obj = -1;
 		}
 		set_struct_page(obj);
-		heap[slot].page->local.struct_ptr = obj;
 	} else {
 		// call finished: clean up stack and jump to return address
 		union vm_value r[2];
@@ -787,6 +803,24 @@ void vm_hll_resume_load(void)
 	stack_push(0);
 }
 
+void vm_hll_msgbox_ok_cancel(void)
+{
+	int result = 0;
+	struct string *str = stack_peek_string(0);
+	char *utf = sjis2utf(str->text, str->size);
+	const SDL_MessageBoxData mbox = {
+		SDL_MESSAGEBOX_INFORMATION, NULL, "xsystem4", utf,
+		SDL_arraysize(ok_cancel_buttons), ok_cancel_buttons, NULL
+	};
+	if (SDL_ShowMessageBox(&mbox, &result)) {
+		WARNING("Error displaying message box: %s", SDL_GetError());
+		result = 0;
+	}
+	free(utf);
+	heap_unref(stack_pop().i);
+	stack_push(result == 1);
+}
+
 static void system_call(enum syscall_code code)
 {
 	switch (code) {
@@ -834,25 +868,7 @@ static void system_call(enum syscall_code code)
 		break;
 	}
 	case SYS_MSGBOX_OK_CANCEL: {
-		int result = 0;
-		struct string *str = stack_peek_string(0);
-		char *utf = sjis2utf(str->text, str->size);
-
-		const SDL_MessageBoxData mbox = {
-			SDL_MESSAGEBOX_INFORMATION,
-			NULL,
-			"xsystem4",
-			utf,
-			SDL_arraysize(ok_cancel_buttons),
-			ok_cancel_buttons,
-			NULL
-		};
-		if (SDL_ShowMessageBox(&mbox, &result)) {
-			WARNING("Error displaying message box");
-		}
-		free(utf);
-		heap_unref(stack_pop().i);
-		stack_push(result);
+		vm_hll_msgbox_ok_cancel();
 		break;
 	}
 	case SYS_RESUME_SAVE: {
@@ -1256,9 +1272,11 @@ static enum opcode execute_instruction(enum opcode opcode)
 			if (ctor < 0) {
 				create_struct(struct_type, &v);
 				stack_push(v);
+				if (AIN_VERSION_GTE(ain, 14, 0))
+					record_owned_ref_temporary(v.i, instr_ptr + instruction_width(NEW));
 			} else {
 				// Allocate struct page (including nested struct/array members), then invoke explicit ctor
-				int slot = alloc_struct(struct_type);
+				int slot = alloc_struct_for_constructor(struct_type);
 				v.i = slot;
 				// Insert struct_page TWICE below constructor arguments:
 				// once as return value of NEW, once as `this` for method_call
@@ -1339,9 +1357,23 @@ static enum opcode execute_instruction(enum opcode opcode)
 		aref_temporary = -1;
 		int lib = get_argument(0), fun = get_argument(1);
 		hll_call(lib, fun, AIN_VERSION_GTE(ain, 11, 0) ? get_argument(2) : 0, temporary);
-		if (AIN_VERSION_GTE(ain, 14, 0) && stack_ptr > 0 &&
-				ain->libraries[lib].functions[fun].return_type.data == AIN_ARRAY)
-			record_owned_ref_temporary(stack_peek(0).i, instr_ptr + instruction_width(CALLHLL));
+		if (AIN_VERSION_GTE(ain, 14, 0) && stack_ptr > 0) {
+			const struct ain_hll_function *f = &ain->libraries[lib].functions[fun];
+			// Generic class values already carry the retained return reference.
+			// The odd accessor overloads return an owning array/index pair;
+			// they must not transfer a scalar object temporary instead.
+			int type_arg = get_argument(2);
+			bool array_class = !strcmp(ain->libraries[lib].name, "Array") &&
+				(type_arg & 0xffff) == 2 && (type_arg >> 16) != 3;
+			bool accessor = (!strcmp(f->name, "At") && f->nr_arguments == 2) ||
+				((!strcmp(f->name, "First") || !strcmp(f->name, "Last")) && f->nr_arguments == 1);
+			bool class_result = array_class &&
+				((!strcmp(f->name, "EmplaceBack") && f->nr_arguments == 1) ||
+				 (accessor && !(fun & 1)) ||
+				 (!strcmp(f->name, "First") && f->nr_arguments == 2 && type_arg == 0x10002));
+			if (f->return_type.data == AIN_ARRAY || class_result)
+				record_owned_ref_temporary(stack_peek(0).i, instr_ptr + instruction_width(CALLHLL));
+		}
 		break;
 	}
 	case RETURN: {
@@ -2995,12 +3027,22 @@ static enum opcode execute_instruction(enum opcode opcode)
 				struct_refs = elem && elem->data == AIN_WRAP;
 				option_element = elem && elem->data == AIN_OPTION;
 				es = ain_array_element_slots(elem);
-				while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type)
+				while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type) {
+					if (elem->data == AIN_WRAP)
+						struct_refs = true;
 					elem = elem->array_type;
+				}
 				st = (elem && elem->struc >= 0) ? elem->struc : t->struc;
-				if (elem && es == 1) {
+				if (elem) {
 					switch (elem->data) {
-					case AIN_STRUCT: dt = AIN_ARRAY_STRUCT; break;
+					case AIN_STRUCT:
+					case AIN_REF_STRUCT:
+					case AIN_IFACE:
+					case AIN_IFACE_WRAP:
+						dt = AIN_ARRAY_STRUCT;
+						if (es > 1 || elem->data == AIN_REF_STRUCT)
+							struct_refs = true;
+						break;
 					case AIN_STRING: dt = AIN_ARRAY_STRING; break;
 					case AIN_FLOAT:  dt = AIN_ARRAY_FLOAT; break;
 					case AIN_BOOL:   dt = AIN_ARRAY_BOOL; break;
@@ -3015,7 +3057,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		if (es > 1) {
 			if (dim.i > INT_MAX / es)
 				VM_ERROR("X_A_INIT array length exceeds slot capacity: %d", dim.i);
-			struct page *ap = alloc_page(ARRAY_PAGE, AIN_ARRAY_INT, dim.i > 0 ? dim.i * es : 0);
+			struct page *ap = alloc_page(ARRAY_PAGE, dt, dim.i > 0 ? dim.i * es : 0);
 			ap->array.struct_type = st;
 			ap->array.rank = 1;
 			ap->array.elem_slots = es;
@@ -3026,7 +3068,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 			}
 			heap_set_page(slot, ap);
 		} else if (dim.i > 0) {
-			heap_set_page(slot, alloc_array(1, &dim, dt, st, true));
+			heap_set_page(slot, alloc_array(1, &dim, dt, st, !struct_refs));
 		} else {
 			struct page *ap = alloc_page(ARRAY_PAGE, dt, 0);
 			ap->array.struct_type = st;
@@ -3174,9 +3216,10 @@ int vm_execute_ain(struct ain *program)
 	heap_set_page(0, alloc_page(GLOBAL_PAGE, 0, ain->nr_globals));
 	for (int i = 0; i < ain->nr_globals; i++) {
 		if (ain->globals[i].type.data == AIN_STRUCT) {
-			// XXX: need to allocate storage for global structs BEFORE calling
-			//      constructors.
-			heap[0].page->values[i].i = alloc_struct(ain->globals[i].type.struc);
+			// v14's generated initializer replaces every global object before
+			// construction. A preallocated placeholder must not run a destructor.
+			heap[0].page->values[i].i = AIN_VERSION_GTE(ain, 14, 0) && ain->alloc >= 0
+				? -1 : alloc_struct(ain->globals[i].type.struc);
 		} else if (ain->globals[i].type.data == AIN_ARRAY) {
 			int aslot = heap_alloc_slot(VM_PAGE);
 			struct ain_type *elem = ain->globals[i].type.array_type;

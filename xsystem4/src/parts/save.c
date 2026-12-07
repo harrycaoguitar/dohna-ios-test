@@ -14,9 +14,14 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <limits.h>
 #include "system4.h"
 #include "system4/string.h"
 #include "system4/archive.h"
+#include "system4/little_endian.h"
+#include "system4/hashtable.h"
+#include "system4/flat.h"
+#include <zlib.h>
 
 #include "vm/page.h"
 #include "asset_manager.h"
@@ -25,7 +30,7 @@
 #include "parts_internal.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 11
+#define CURRENT_SAVE_VERSION 24
 
 // Old save data can store a layout box as this sprite type.
 #define LEGACY_SPRITE_LAYOUTBOX 12
@@ -146,6 +151,8 @@ static void load_parts_animation(struct iarray_reader *r, struct parts *parts,
 
 	anim->elapsed = iarray_read(r);
 	anim->current_frame = iarray_read(r);
+	if (anim->nr_frames && anim->current_frame < anim->nr_frames)
+		anim->common.texture = anim->frames[anim->current_frame];
 }
 
 static void save_parts_numeral(struct iarray_writer *w, struct parts_numeral *num)
@@ -188,6 +195,8 @@ static void save_parts_gauge(struct iarray_writer *w, struct parts_gauge *gauge)
 	iarray_write(w, gauge->cg_no);
 	iarray_write_float(w, gauge->rate);
 	iarray_write(w, gauge->reverse);
+	iarray_write_float(w, gauge->numerator);
+	iarray_write_float(w, gauge->denominator);
 }
 
 static void load_parts_gauge(struct iarray_reader *r, struct parts *parts,
@@ -196,6 +205,8 @@ static void load_parts_gauge(struct iarray_reader *r, struct parts *parts,
 	gauge->cg_no = iarray_read(r);
 	gauge->rate = iarray_read_float(r);
 	gauge->reverse = version >= 10 && iarray_read(r);
+	float numerator = version >= 18 ? iarray_read_float(r) : gauge->rate;
+	float denominator = version >= 18 ? iarray_read_float(r) : 1.0f;
 
 	if (gauge->cg_no >= 0)
 		parts_gauge_set_cg_by_index(parts, gauge, gauge->cg_no);
@@ -203,6 +214,8 @@ static void load_parts_gauge(struct iarray_reader *r, struct parts *parts,
 		parts_vgauge_set_rate(parts, gauge, gauge->rate);
 	else
 		parts_hgauge_set_rate(parts, gauge, gauge->rate);
+	gauge->numerator = numerator;
+	gauge->denominator = denominator;
 }
 
 static void save_parts_cp_op(struct iarray_writer *w, struct parts_cp_op *op)
@@ -246,6 +259,8 @@ static void save_parts_cp_op(struct iarray_writer *w, struct parts_cp_op *op)
 		break;
 	case PARTS_CP_DRAW_TEXT:
 	case PARTS_CP_COPY_TEXT:
+	case PARTS_CP_ONLY_ALPHA_TEXT:
+	case PARTS_CP_ALPHA_BLEND_TEXT:
 		iarray_write_string(w, op->text.text);
 		iarray_write(w, op->text.x);
 		iarray_write(w, op->text.y);
@@ -258,6 +273,61 @@ static void save_parts_cp_op(struct iarray_writer *w, struct parts_cp_op *op)
 		iarray_write(w, op->filter.w);
 		iarray_write(w, op->filter.h);
 		iarray_write(w, op->filter.full_size);
+		break;
+	case PARTS_CP_BLUR_FILTER:
+		iarray_write(w, op->blur.x); iarray_write(w, op->blur.y);
+		iarray_write(w, op->blur.w); iarray_write(w, op->blur.h);
+		iarray_write(w, op->blur.radius);
+		iarray_write(w, op->blur.horizontal); iarray_write(w, op->blur.full_size);
+		break;
+	case PARTS_CP_MUL_AMAP_GRADATION:
+		iarray_write(w, op->gradation.x);
+		iarray_write(w, op->gradation.y);
+		iarray_write(w, op->gradation.w);
+		iarray_write(w, op->gradation.h);
+		iarray_write(w, op->gradation.first_a);
+		iarray_write(w, op->gradation.last_a);
+		iarray_write(w, op->gradation.horizontal);
+		iarray_write(w, op->gradation.full_size);
+		break;
+	case PARTS_CP_RGB_GRADATION:
+		iarray_write(w, op->rgb_gradation.x);
+		iarray_write(w, op->rgb_gradation.y);
+		iarray_write(w, op->rgb_gradation.w);
+		iarray_write(w, op->rgb_gradation.h);
+		iarray_write(w, op->rgb_gradation.top_r);
+		iarray_write(w, op->rgb_gradation.top_g);
+		iarray_write(w, op->rgb_gradation.top_b);
+		iarray_write(w, op->rgb_gradation.bottom_r);
+		iarray_write(w, op->rgb_gradation.bottom_g);
+		iarray_write(w, op->rgb_gradation.bottom_b);
+		iarray_write(w, op->rgb_gradation.full_size);
+		break;
+	case PARTS_CP_CIRCLE_AMAP:
+		iarray_write(w, op->circle.x);
+		iarray_write(w, op->circle.y);
+		iarray_write(w, op->circle.radius);
+		iarray_write(w, op->circle.alpha);
+		iarray_write(w, op->circle.line_width);
+		iarray_write(w, op->circle.filled);
+		break;
+	case PARTS_CP_POLYGON_ALPHA_BLEND:
+		iarray_write(w,op->polygon.count);
+		for (unsigned i=0;i<op->polygon.count;i++) iarray_write_point(w,&op->polygon.points[i]);
+		iarray_write_color(w,&op->polygon.color);
+		iarray_write(w,op->polygon.round_corner);
+		iarray_write(w,op->polygon.angle);
+		break;
+	case PARTS_CP_CIRCLE_ALPHA_BLEND:
+		iarray_write(w,op->color_circle.x); iarray_write(w,op->color_circle.y);
+		iarray_write(w,op->color_circle.radius); iarray_write_color(w,&op->color_circle.color);
+		break;
+	case PARTS_CP_CIRCLE_IN_RECT:
+		iarray_write(w, op->circle_rect.rect.x); iarray_write(w, op->circle_rect.rect.y);
+		iarray_write(w, op->circle_rect.rect.w); iarray_write(w, op->circle_rect.rect.h);
+		iarray_write_color(w, &op->circle_rect.color);
+		iarray_write(w, op->circle_rect.command); iarray_write(w, op->circle_rect.start_angle);
+		iarray_write(w, op->circle_rect.sweep_angle); iarray_write(w, op->circle_rect.angle);
 		break;
 	}
 }
@@ -279,10 +349,30 @@ static struct string *load_cp_cg_name(struct iarray_reader *r, int version)
 	return name;
 }
 
+static void load_cp_blend_color(struct iarray_reader *r, SDL_Color *color)
+{
+	int channels[4];
+	for (int i=0;i<4;i++) {
+		channels[i]=iarray_read(r);
+		if (channels[i]<0 || channels[i]>255) r->error=1;
+	}
+	*color=(SDL_Color){channels[0],channels[1],channels[2],channels[3]};
+}
+
 static struct parts_cp_op *load_parts_cp_op(struct iarray_reader *r, int version)
 {
 	struct parts_cp_op *op = xcalloc(1, sizeof(struct parts_cp_op));
 	op->type = iarray_read(r);
+	if (op->type<0 || op->type>=PARTS_NR_CP_TYPES ||
+			(version<16 && op->type>=PARTS_CP_POLYGON_ALPHA_BLEND) ||
+			(version<17 && op->type>=PARTS_CP_ONLY_ALPHA_TEXT) ||
+			(version<20 && op->type>=PARTS_CP_ALPHA_BLEND_TEXT) ||
+			(version<21 && op->type>=PARTS_CP_BLUR_FILTER) ||
+			(version<23 && op->type>=PARTS_CP_CIRCLE_IN_RECT)) {
+		r->error=1;
+		free(op);
+		return NULL;
+	}
 	switch (op->type) {
 	case PARTS_CP_CREATE:
 	case PARTS_CP_CREATE_PIXEL_ONLY:
@@ -321,6 +411,8 @@ static struct parts_cp_op *load_parts_cp_op(struct iarray_reader *r, int version
 		break;
 	case PARTS_CP_DRAW_TEXT:
 	case PARTS_CP_COPY_TEXT:
+	case PARTS_CP_ONLY_ALPHA_TEXT:
+	case PARTS_CP_ALPHA_BLEND_TEXT:
 		op->text.text = iarray_read_string(r);
 		op->text.x = iarray_read(r);
 		op->text.y = iarray_read(r);
@@ -334,7 +426,77 @@ static struct parts_cp_op *load_parts_cp_op(struct iarray_reader *r, int version
 		op->filter.h = iarray_read(r);
 		op->filter.full_size = !!iarray_read(r);
 		break;
+	case PARTS_CP_BLUR_FILTER:
+		op->blur.x = iarray_read(r); op->blur.y = iarray_read(r);
+		op->blur.w = iarray_read(r); op->blur.h = iarray_read(r);
+		op->blur.radius = iarray_read(r);
+		op->blur.horizontal = !!iarray_read(r); op->blur.full_size = !!iarray_read(r);
+		if (op->blur.radius < 0) r->error = 1;
+		break;
+	case PARTS_CP_MUL_AMAP_GRADATION:
+		op->gradation.x = iarray_read(r);
+		op->gradation.y = iarray_read(r);
+		op->gradation.w = iarray_read(r);
+		op->gradation.h = iarray_read(r);
+		op->gradation.first_a = iarray_read(r);
+		op->gradation.last_a = iarray_read(r);
+		op->gradation.horizontal = !!iarray_read(r);
+		op->gradation.full_size = !!iarray_read(r);
+		break;
+	case PARTS_CP_RGB_GRADATION:
+		op->rgb_gradation.x = iarray_read(r);
+		op->rgb_gradation.y = iarray_read(r);
+		op->rgb_gradation.w = iarray_read(r);
+		op->rgb_gradation.h = iarray_read(r);
+		op->rgb_gradation.top_r = iarray_read(r);
+		op->rgb_gradation.top_g = iarray_read(r);
+		op->rgb_gradation.top_b = iarray_read(r);
+		op->rgb_gradation.bottom_r = iarray_read(r);
+		op->rgb_gradation.bottom_g = iarray_read(r);
+		op->rgb_gradation.bottom_b = iarray_read(r);
+		op->rgb_gradation.full_size = !!iarray_read(r);
+		break;
+	case PARTS_CP_CIRCLE_AMAP:
+		op->circle.x = iarray_read(r);
+		op->circle.y = iarray_read(r);
+		op->circle.radius = iarray_read(r);
+		op->circle.alpha = iarray_read(r);
+		op->circle.line_width = iarray_read(r);
+		op->circle.filled = !!iarray_read(r);
+		break;
+	case PARTS_CP_POLYGON_ALPHA_BLEND: {
+		int count=iarray_read(r);
+		if (count<3 || count>PARTS_MAX_POLYGON_POINTS || r->pos>r->size ||
+				r->size-r->pos<6 || (unsigned)count>(r->size-r->pos-6)/2) {
+			r->error=1; free(op); return NULL;
+		}
+		op->polygon.count=count;
+		op->polygon.points=xcalloc(count,sizeof(Point));
+		for (int i=0;i<count;i++) iarray_read_point(r,&op->polygon.points[i]);
+		load_cp_blend_color(r,&op->polygon.color);
+		int rounded=iarray_read(r);
+		if (rounded!=0 && rounded!=1) r->error=1;
+		op->polygon.round_corner=rounded; op->polygon.angle=iarray_read(r);
+		break;
 	}
+	case PARTS_CP_CIRCLE_ALPHA_BLEND:
+		op->color_circle.x=iarray_read(r); op->color_circle.y=iarray_read(r);
+		op->color_circle.radius=iarray_read(r); load_cp_blend_color(r,&op->color_circle.color);
+		if (op->color_circle.radius<0 || op->color_circle.radius>INT_MAX/2) r->error=1;
+		break;
+	case PARTS_CP_CIRCLE_IN_RECT:
+		op->circle_rect.rect.x = iarray_read(r); op->circle_rect.rect.y = iarray_read(r);
+		op->circle_rect.rect.w = iarray_read(r); op->circle_rect.rect.h = iarray_read(r);
+		load_cp_blend_color(r, &op->circle_rect.color);
+		op->circle_rect.command = iarray_read(r); op->circle_rect.start_angle = iarray_read(r);
+		op->circle_rect.sweep_angle = iarray_read(r); op->circle_rect.angle = iarray_read(r);
+		if (op->circle_rect.rect.w < 0 || op->circle_rect.rect.h < 0 ||
+				(op->circle_rect.command != PARTS_CP_CMD_FILL_CIRCLE_AMAP_IN_RECT &&
+				 op->circle_rect.command != PARTS_CP_CMD_FILL_CIRCLE_ALPHA_BLEND_IN_RECT &&
+				 op->circle_rect.command != PARTS_CP_CMD_FILL_PIE_WITH_ALPHA_IN_RECT)) r->error = 1;
+		break;
+	}
+	if (r->error) {parts_cp_op_free(op);return NULL;}
 	return op;
 }
 
@@ -358,11 +520,13 @@ static void load_parts_construction_process(struct iarray_reader *r, struct part
 		struct parts_construction_process *cproc, int version)
 {
 	int ops_count = iarray_read(r);
+	if (ops_count<0 || r->pos>r->size || (unsigned)ops_count>r->size-r->pos) {r->error=1;return;}
 	for (int i = 0; i < ops_count; i++) {
 		struct parts_cp_op *op = load_parts_cp_op(r, version);
+		if (!op) {r->error=1;return;}
 		parts_add_cp_op(cproc, op);
 	}
-	parts_build_construction_process(parts, cproc);
+	if (!parts_build_construction_process(parts, cproc)) r->error=1;
 }
 
 static void save_parts_flash(struct iarray_writer *w, struct parts_flash *flash)
@@ -392,8 +556,101 @@ static void load_parts_flat(struct iarray_reader *r, struct parts *parts,
 {
 	struct string *name = iarray_read_string_or_null(r);
 	parts_flat_load(parts, flat, name);
-	free_string(name);
+	if (name)
+		free_string(name);
 	flat->needs_advance = true;
+}
+
+static void save_back_flat_state(struct iarray_writer *w, struct flat_layer_state *state)
+{
+	iarray_write(w, state->current_frame);
+	iarray_write(w, state->stopped);
+	iarray_write(w, state->suppress_advance);
+	iarray_write(w, state->jump_target);
+	iarray_write(w, state->nr_timelines);
+	for (size_t i = 0; i < state->nr_timelines; i++) {
+		iarray_write(w, state->last_script_keys[i]);
+		iarray_write(w, !!state->children[i]);
+		if (state->children[i])
+			save_back_flat_state(w, state->children[i]);
+	}
+}
+
+static bool load_back_flat_state(struct iarray_reader *r, struct parts_flat *flat,
+		struct flat_layer_state *state, struct flat_timeline *timelines,
+		size_t nr_timelines, unsigned depth)
+{
+	if (!state || depth > FLAT_MAX_ANCESTOR_DEPTH) {
+		r->error = 1;
+		return false;
+	}
+	state->current_frame = iarray_read(r);
+	state->stopped = iarray_read(r);
+	state->suppress_advance = iarray_read(r);
+	state->jump_target = iarray_read(r);
+	int count = iarray_read(r);
+	if (r->error || state->current_frame < 0 || count < 0 ||
+		(size_t)count != nr_timelines || (unsigned)count > (r->size - r->pos) / 2) {
+		r->error = 1;
+		return false;
+	}
+	for (int i = 0; i < count; i++) {
+		state->last_script_keys[i] = iarray_read(r);
+		int child = iarray_read(r);
+		if (r->error || (child != 0 && child != 1)) {
+			r->error = 1;
+			return false;
+		}
+		if (!child)
+			continue;
+		int library = parts_flat_find_library(flat->flat, timelines[i].library_name->text);
+		if (library < 0 || flat->flat->libraries[library].type != FLAT_LIB_TIMELINE) {
+			r->error = 1;
+			return false;
+		}
+		struct flat_library *lib = &flat->flat->libraries[library];
+		struct flat_layer_state *next = xcalloc(1, sizeof(*next));
+		next->nr_timelines = lib->timeline.nr_timelines;
+		next->last_script_keys = xcalloc(next->nr_timelines, sizeof(int));
+		next->children = xcalloc(next->nr_timelines, sizeof(*next->children));
+		state->children[i] = next;
+		if (!load_back_flat_state(r, flat, next, lib->timeline.timelines,
+			lib->timeline.nr_timelines, depth + 1))
+			return false;
+	}
+	return !r->error;
+}
+
+static void save_back_scene_runtime(struct iarray_writer *w, struct parts *parts)
+{
+	for (int i = 0; i < PARTS_NR_STATES; i++) {
+		struct parts_sprite *sprite = &parts->sprites[i];
+		bool flat = sprite->type == PARTS_SPRITE_FLAT && sprite->flat.root_state;
+		iarray_write(w, flat);
+		if (flat)
+			save_back_flat_state(w, sprite->flat.root_state);
+	}
+}
+
+static bool load_back_scene_runtime(struct iarray_reader *r, struct parts *parts)
+{
+	for (int i = 0; i < PARTS_NR_STATES; i++) {
+		int present = iarray_read(r);
+		if (r->error || (present != 0 && present != 1))
+			return false;
+		if (!present)
+			continue;
+		struct parts_sprite *sprite = &parts->sprites[i];
+		if (sprite->type != PARTS_SPRITE_FLAT || !sprite->flat.flat)
+			return false;
+		struct parts_flat *flat = &sprite->flat;
+		if (!load_back_flat_state(r, flat, flat->root_state, flat->flat->timelines,
+			flat->flat->nr_timelines, 0))
+			return false;
+		flat->needs_advance = false;
+		flat->stopped = true;
+	}
+	return !r->error;
 }
 
 static void save_parts_3dlayer(struct iarray_writer *w, struct parts_3dlayer *l)
@@ -768,6 +1025,36 @@ static void load_parts_widget(struct iarray_reader *r, struct parts *parts)
 	}
 }
 
+static void save_message_window(struct iarray_writer *w, struct pe_msgwin *mw)
+{
+	iarray_write(w, mw != NULL);
+	if (!mw) return;
+	const int values[] = {mw->text_no, mw->area_x, mw->area_y, mw->area_w, mw->area_h,
+		mw->font_face, mw->font_size, mw->fr, mw->fg, mw->fb, mw->er, mw->eg, mw->eb,
+		mw->char_space, mw->line_space, mw->speed, mw->wrapping, mw->fixed};
+	for (unsigned i = 0; i < sizeof(values) / sizeof(*values); i++) iarray_write(w, values[i]);
+	iarray_write_float(w, mw->bold_weight); iarray_write_float(w, mw->edge_weight);
+	iarray_write_float(w, mw->mul_color_rate); iarray_write_float(w, mw->alpha_rate);
+	iarray_write_string(w, mw->text); iarray_write_string(w, mw->cg_name);
+}
+
+static struct pe_msgwin *load_message_window(struct iarray_reader *r, int parts_no)
+{
+	if (!iarray_read(r)) return NULL;
+	struct pe_msgwin *mw = xcalloc(1, sizeof(*mw)); mw->parts_no = parts_no;
+	int *values[] = {&mw->text_no, &mw->area_x, &mw->area_y, &mw->area_w, &mw->area_h,
+		&mw->font_face, &mw->font_size, &mw->fr, &mw->fg, &mw->fb, &mw->er, &mw->eg, &mw->eb,
+		&mw->char_space, &mw->line_space, &mw->speed};
+	for (unsigned i = 0; i < sizeof(values) / sizeof(*values); i++) *values[i] = iarray_read(r);
+	mw->wrapping = iarray_read(r); mw->fixed = iarray_read(r);
+	mw->bold_weight = iarray_read_float(r); mw->edge_weight = iarray_read_float(r);
+	mw->mul_color_rate = iarray_read_float(r); mw->alpha_rate = iarray_read_float(r);
+	mw->text = iarray_read_string(r); mw->cg_name = iarray_read_string(r);
+	if (mw->text_no == parts_no || mw->area_w < 0 || mw->area_h < 0 || mw->font_size <= 0)
+		r->error = 1;
+	return mw;
+}
+
 static void save_parts(struct iarray_writer *w, struct parts *parts)
 {
 	iarray_write(w, parts->no);
@@ -817,13 +1104,26 @@ static void save_parts(struct iarray_writer *w, struct parts *parts)
 	iarray_write(w, parts->clip_enabled);
 	iarray_write_rectangle(w, &parts->clip_area);
 	iarray_write(w, parts->raw_component_type);
+	iarray_write(w, parts->event_delegate_index);
+	iarray_write(w, parts->unique_id);
+	iarray_write(w, parts->disable_input_process);
+	iarray_write(w, parts->want_save_back_scene);
+	iarray_write(w, parts->local.reverse_tb);
+	iarray_write(w, parts->local.reverse_lr);
+	iarray_write(w, parts->wheelable);
+	save_message_window(w, parts->msgwin);
+	iarray_write(w, parts->swipe_type);
 }
 
-static void load_parts(struct iarray_reader *r, int version)
+static struct parts *load_parts(struct iarray_reader *r, int version)
 {
 	int no = iarray_read(r);
 	struct parts *parts = parts_get(no);
 	parts->state = iarray_read(r);
+	if (r->error || !parts_state_valid(parts->state)) {
+		r->error = 1;
+		return parts;
+	}
 	for (int i = 0; i < PARTS_NR_STATES; i++) {
 		load_parts_sprite(r, parts, &parts->sprites[i], version);
 	}
@@ -874,10 +1174,26 @@ static void load_parts(struct iarray_reader *r, int version)
 		iarray_read_rectangle(r, &parts->clip_area);
 		parts->raw_component_type = iarray_read(r);
 	}
+	if (version >= 12) {
+		parts->event_delegate_index = iarray_read(r);
+		parts->unique_id = iarray_read(r);
+		parts->disable_input_process = iarray_read(r);
+	}
+	if (version >= 13)
+		parts->want_save_back_scene = iarray_read(r);
+	parts->local.reverse_tb = version >= 15 && iarray_read(r);
+	parts->global.reverse_tb = false; // recomputed from the restored hierarchy
+	parts->local.reverse_lr = version >= 18 && iarray_read(r);
+	parts->global.reverse_lr = false;
+	parts->wheelable = version >= 19 && iarray_read(r);
+	if (version >= 22) parts->msgwin = load_message_window(r, no);
+	parts->swipe_type = version >= 24 ? iarray_read(r) : 0;
+	if (parts->swipe_type < 0 || parts->swipe_type > 4) r->error = 1;
 
 	parts_list_resort(parts);
 	parts_component_dirty(parts);
 	parts_recalculate_hitbox(parts);
+	return parts;
 }
 
 static void save_numeral_fonts(struct iarray_writer *w)
@@ -893,9 +1209,14 @@ static void save_numeral_fonts(struct iarray_writer *w)
 	}
 }
 
-static void load_numeral_fonts(struct iarray_reader *r)
+static bool load_numeral_fonts(struct iarray_reader *r)
 {
 	parts_nr_numeral_fonts = iarray_read(r);
+	if (r->error || parts_nr_numeral_fonts < 0 ||
+		(unsigned)parts_nr_numeral_fonts > (r->size - r->pos) / 14) {
+		parts_nr_numeral_fonts = 0;
+		return false;
+	}
 	parts_numeral_fonts = xcalloc(parts_nr_numeral_fonts, sizeof(struct parts_numeral_font));
 	for (int i = 0; i < parts_nr_numeral_fonts; i++) {
 		struct parts_numeral_font *font = &parts_numeral_fonts[i];
@@ -906,15 +1227,35 @@ static void load_numeral_fonts(struct iarray_reader *r)
 		}
 		parts_numeral_font_init(font);
 	}
+	return !r->error;
 }
 
-static bool parts_engine_save(struct page **buffer, bool save_hidden)
+static void back_scene_require_part(struct hash_table *required, struct parts *parts)
+{
+	if (!parts)
+		return;
+	struct ht_slot *slot = ht_put_int(required, parts->no, NULL);
+	if (slot->value)
+		return;
+	slot->value = parts;
+	back_scene_require_part(required, parts->parent);
+	if (parts->msgwin)
+		back_scene_require_part(required, parts_try_get(parts->msgwin->text_no));
+	const int links[] = {parts->global.alpha_clipper_parts_no, parts->checkbox_show_link,
+		parts->linked_to, parts->leading_caption};
+	for (unsigned i = 0; i < sizeof(links) / sizeof(*links); i++) {
+		if (links[i] > 0)
+			back_scene_require_part(required, parts_try_get(links[i]));
+	}
+}
+
+static bool parts_engine_save(struct page **buffer, bool save_hidden, bool back_only)
 {
 	// get parts into clean state first
 	PE_UpdateComponent(0);
 
 	struct iarray_writer w;
-	iarray_init_writer(&w, "XPE");
+	iarray_init_writer(&w, back_only ? "XBP" : "XPE");
 	iarray_write(&w, CURRENT_SAVE_VERSION);
 	if (CURRENT_SAVE_VERSION > 1)
 		save_numeral_fonts(&w);
@@ -929,14 +1270,25 @@ static bool parts_engine_save(struct page **buffer, bool save_hidden)
 
 	unsigned count = 0;
 	struct parts *parts;
+	struct hash_table *required = back_only ? ht_create(1024) : NULL;
+	if (back_only) {
+		PARTS_LIST_FOREACH(parts) {
+			if (parts->want_save_back_scene)
+				back_scene_require_part(required, parts);
+		}
+	}
 	PARTS_LIST_FOREACH(parts) {
 		if (!save_hidden && !parts->global.show)
 			continue;
-		if (!parts->want_save)
+		if (back_only ? !ht_get_int(required, parts->no, NULL) : !parts->want_save)
 			continue;
 		save_parts(&w, parts);
+		if (back_only)
+			save_back_scene_runtime(&w, parts);
 		count++;
 	}
+	if (required)
+		ht_free_int(required);
 
 	iarray_write_at(&w, count_pos, count);
 
@@ -952,36 +1304,21 @@ static bool parts_engine_save(struct page **buffer, bool save_hidden)
 
 bool PE_SaveWithoutHideParts(struct page **buffer)
 {
-	return parts_engine_save(buffer, false);
+	return parts_engine_save(buffer, false, false);
 }
 
 bool PE_Save(struct page **buffer)
 {
-	return parts_engine_save(buffer, true);
+	return parts_engine_save(buffer, true, false);
 }
 
-bool PE_Load(struct page **buffer)
+static bool parts_engine_load(struct iarray_reader *reader, int version, bool back_only)
 {
-	if (!(*buffer)) {
-		WARNING("savedata array is empty");
-		return false;
-	}
-
-	struct iarray_reader r;
-	if (!iarray_init_reader(&r, *buffer, "XPE")) {
-		WARNING("unrecognized savedata magic");
-		return false;
-	}
-	int version = iarray_read(&r);
-	if (version > CURRENT_SAVE_VERSION) {
-		WARNING("unrecognized savedata version");
-		return false;
-	}
-
+	struct iarray_reader r = *reader;
 	parts_release_all();
 
-	if (version > 1)
-		load_numeral_fonts(&r);
+	if (version > 1 && !load_numeral_fonts(&r))
+		return false;
 
 	if (version > 3 || (version == 3 && parts_multi_controller)) {
 		int active = iarray_read(&r);
@@ -998,15 +1335,126 @@ bool PE_Load(struct page **buffer)
 	}
 
 	int nr_parts = iarray_read(&r);
-	if (nr_parts < 0) {
+	if (r.error || nr_parts < 0 || (unsigned)nr_parts > r.size - r.pos) {
 		WARNING("invalid parts count");
 		return false;
 	}
 
 	for (int i = 0; i < nr_parts; i++) {
-		load_parts(&r, version);
+		struct parts *parts = load_parts(&r, version);
+		if (r.error || (back_only && !load_back_scene_runtime(&r, parts)))
+			return false;
 	}
 
 	parts_engine_clean();
+	*reader = r;
+	return !r.error;
+}
+
+bool PE_Load(struct page **buffer)
+{
+	if (!(*buffer)) {
+		WARNING("savedata array is empty");
+		return false;
+	}
+	struct iarray_reader r;
+	if (!iarray_init_reader(&r, *buffer, "XPE")) {
+		WARNING("unrecognized savedata magic");
+		return false;
+	}
+	int version = iarray_read(&r);
+	if (version < 0 || version > CURRENT_SAVE_VERSION) {
+		WARNING("unrecognized savedata version");
+		return false;
+	}
+	return parts_engine_load(&r, version, false);
+}
+
+static bool back_scene_array(struct page *page)
+{
+	return page && page->type == ARRAY_PAGE && page->a_type == AIN_ARRAY_INT &&
+		page->array.rank == 1 && page->array.elem_slots <= 1;
+}
+
+static uint32_t back_scene_crc(struct page *page)
+{
+	uLong crc = crc32(0, Z_NULL, 0);
+	for (int i = 0; i < page->nr_vars; i++) {
+		if (i == 8)
+			continue;
+		uint8_t word[4];
+		LittleEndian_putDW(word, 0, page->values[i].i);
+		crc = crc32(crc, word, sizeof(word));
+	}
+	return crc;
+}
+
+bool PE_SaveBackScene(struct page **buffer)
+{
+	if (!buffer || (*buffer && !back_scene_array(*buffer)))
+		return false;
+	struct page *payload = NULL;
+	if (!parts_engine_save(&payload, true, true))
+		return false;
+	struct iarray_writer w;
+	iarray_init_writer(&w, "XBS");
+	iarray_write(&w, 1);
+	Point origin = parts_get_global_pos();
+	iarray_write_point(&w, &origin);
+	iarray_write(&w, payload->nr_vars);
+	iarray_write(&w, 0); // integrity check, not a substitute for the component codec
+	for (int i = 0; i < payload->nr_vars; i++)
+		iarray_write(&w, payload->values[i].i);
+	free_page(payload);
+	struct page *saved = iarray_to_page(&w);
+	iarray_free_writer(&w);
+	saved->values[8].i = back_scene_crc(saved);
+	if (*buffer) {
+		delete_page_vars(*buffer);
+		free_page(*buffer);
+	}
+	*buffer = saved;
+	return true;
+}
+
+bool PE_LoadBackScene(struct page **buffer)
+{
+	if (!buffer || !back_scene_array(*buffer) || (*buffer)->nr_vars < 14)
+		return false;
+	struct page *saved = *buffer;
+	struct iarray_reader r;
+	if (!iarray_init_reader(&r, saved, "XBS") || iarray_read(&r) != 1)
+		return false;
+	Point origin;
+	iarray_read_point(&r, &origin);
+	int words = iarray_read(&r);
+	uint32_t crc = iarray_read(&r);
+	if (r.error || words < 5 || (unsigned)words != r.size - r.pos ||
+		crc != back_scene_crc(saved))
+		return false;
+	/* Give the existing codec a bounded view of the verified payload. */
+	struct page *payload = alloc_page(ARRAY_PAGE, AIN_ARRAY_INT, words);
+	payload->array.rank = 1;
+	memcpy(payload->values, saved->values + r.pos, words * sizeof(*payload->values));
+	bool valid = iarray_init_reader(&r, payload, "XBP");
+	int version = iarray_read(&r);
+	if (!valid || r.error || version < 13 || version > CURRENT_SAVE_VERSION) {
+		free_page(payload);
+		return false;
+	}
+	struct parts_context *context = parts_context_create(origin);
+	parts_context_enter(context);
+	bool loaded = parts_engine_load(&r, version, true) && !r.error && r.pos == r.size;
+	if (loaded) {
+		PE_UpdateComponent(0);
+		parts_render_update();
+	}
+	parts_context_leave(context);
+	free_page(payload);
+	if (!loaded) {
+		parts_context_free(context);
+		return false;
+	}
+	parts_context_publish_back_scene(context);
 	return true;
 }

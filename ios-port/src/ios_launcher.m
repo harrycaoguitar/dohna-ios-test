@@ -1,6 +1,9 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <SDL.h>
+#include <SDL_syswm.h>
+#include <math.h>
+#include "gfx/viewport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -9,6 +12,27 @@
  * xsystem4 原入口点（编译时需将 xsystem4/src/system4.c 中的 main 重命名为 xsystem4_main）
  */
 extern int xsystem4_main(int argc, char *argv[]);
+
+SDL_Rect gfx_ios_safe_area(SDL_Window *window, int drawable_w, int drawable_h) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_UIKIT) {
+        return (SDL_Rect){0};
+    }
+    UIView *view = info.info.uikit.window.rootViewController.view;
+    CGSize size = view.bounds.size;
+    if (size.width <= 0 || size.height <= 0 || drawable_w <= 0 || drawable_h <= 0) {
+        return (SDL_Rect){0};
+    }
+    // Read every time: UIKit updates these when rotating or restoring the app.
+    UIEdgeInsets insets = view.safeAreaInsets;
+    int left = (int)ceil(insets.left * drawable_w / size.width);
+    int right = (int)ceil(insets.right * drawable_w / size.width);
+    int top = (int)ceil(insets.top * drawable_h / size.height);
+    int bottom = (int)ceil(insets.bottom * drawable_h / size.height);
+    return (SDL_Rect){left, top, MAX(0, drawable_w - left - right),
+        MAX(0, drawable_h - top - bottom)};
+}
 
 static NSString *resolveGameDirectory(void) {
     NSFileManager *fm = [NSFileManager defaultManager];

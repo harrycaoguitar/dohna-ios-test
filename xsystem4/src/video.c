@@ -376,7 +376,11 @@ void gfx_toggle_fullscreen(void)
 void gfx_update_screen_scale(void)
 {
 	SDL_GL_GetDrawableSize(sdl.window, &sdl.drawable_w, &sdl.drawable_h);
-	sdl.viewport = gfx_fit_viewport(sdl.w, sdl.h, sdl.drawable_w, sdl.drawable_h);
+	SDL_Rect bounds = {0, 0, sdl.drawable_w, sdl.drawable_h};
+#ifdef __IOS__
+	bounds = gfx_ios_safe_area(sdl.window, sdl.drawable_w, sdl.drawable_h);
+#endif
+	sdl.viewport = gfx_fit_viewport_in_rect(sdl.w, sdl.h, bounds);
 }
 
 void gfx_set_wait_vsync(bool wait)
@@ -511,12 +515,16 @@ void gfx_prepare_job(struct gfx_render_job *job)
 void gfx_run_job(struct gfx_render_job *job)
 {
 	glBindVertexArray(sdl.gl.vao);
-	glEnableVertexAttribArray(job->shader->vertex_pos);
-	glEnableVertexAttribArray(job->shader->vertex_uv);
-
 	glBindBuffer(GL_ARRAY_BUFFER, job->shape == GFX_QUADRILATERAL ? sdl.gl.quad_vbo : sdl.gl.vbo);
-	glVertexAttribPointer(job->shader->vertex_pos, 4, GL_FLOAT, GL_FALSE, sizeof(struct gfx_vertex), NULL);
-	glVertexAttribPointer(job->shader->vertex_uv, 2, GL_FLOAT, GL_FALSE, sizeof(struct gfx_vertex), (void*)offsetof(struct gfx_vertex, u));
+	if (job->shader->vertex_pos >= 0) {
+		glEnableVertexAttribArray(job->shader->vertex_pos);
+		glVertexAttribPointer(job->shader->vertex_pos, 4, GL_FLOAT, GL_FALSE, sizeof(struct gfx_vertex), NULL);
+	}
+	// Constant-color shaders may have their unused UV input optimized out.
+	if (job->shader->vertex_uv >= 0) {
+		glEnableVertexAttribArray(job->shader->vertex_uv);
+		glVertexAttribPointer(job->shader->vertex_uv, 2, GL_FLOAT, GL_FALSE, sizeof(struct gfx_vertex), (void*)offsetof(struct gfx_vertex, u));
+	}
 
 	switch (job->shape) {
 	case GFX_RECTANGLE:
@@ -530,8 +538,10 @@ void gfx_run_job(struct gfx_render_job *job)
 		break;
 	}
 
-	glDisableVertexAttribArray(job->shader->vertex_pos);
-	glDisableVertexAttribArray(job->shader->vertex_uv);
+	if (job->shader->vertex_pos >= 0)
+		glDisableVertexAttribArray(job->shader->vertex_pos);
+	if (job->shader->vertex_uv >= 0)
+		glDisableVertexAttribArray(job->shader->vertex_uv);
 	glBindVertexArray(0);
 	glUseProgram(0);
 }

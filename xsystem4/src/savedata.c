@@ -30,6 +30,7 @@
 #include "system4/string.h"
 
 #include "savedata.h"
+#include "mixer.h"
 #include "vm.h"
 #include "vm/heap.h"
 #include "vm/page.h"
@@ -658,76 +659,6 @@ static const struct ain_type *struct_save_option(struct page *p, int i)
 		|| inner->data == AIN_STRUCT || struct_save_array_type(inner->data) ? inner : NULL;
 }
 
-static bool write_struct_value(struct buffer *out, union vm_value value, enum ain_data_type type, int depth,
-		const char **unsupported_member)
-{
-	if (depth > 64 || out->index >= STRUCT_SAVE_MAX)
-		return false;
-	if (struct_save_scalar(type)) {
-		buffer_write_int8(out, SV_INT);
-		buffer_write_int32(out, value.i);
-		return true;
-	}
-	if (type == AIN_DELEGATE) {
-		// Callbacks belong to the live scene, not the saved game state.
-		buffer_write_int8(out, SV_DELEGATE);
-		return true;
-	}
-	if (type == AIN_STRUCT && value.i == -1) {
-		buffer_write_int8(out, SV_NULL_STRUCT);
-		return true;
-	}
-	if (type == AIN_STRING && string_index_valid(value.i)) {
-		buffer_write_int8(out, SV_STRING);
-		buffer_write_pascal_string(out, heap_get_string(value.i));
-		return true;
-	}
-	if ((type != AIN_STRUCT && !struct_save_array_type(type)) || !page_index_valid(value.i))
-		return false;
-	struct page *p = heap_get_page(value.i);
-	if (!p && type != AIN_STRUCT) {
-		buffer_write_int8(out, SV_NULL_ARRAY);
-		return true;
-	}
-	if (!p || p->type != (type == AIN_STRUCT ? STRUCT_PAGE : ARRAY_PAGE))
-		return false;
-	if (p->type == STRUCT_PAGE) {
-		buffer_write_int8(out, SV_STRUCT);
-		buffer_write_int32(out, p->index);
-	} else {
-		if (p->array.elem_slots > 1 || p->a_type == AIN_ARRAY || !struct_save_array_type(p->a_type))
-			return false;
-		buffer_write_int8(out, SV_ARRAY);
-		buffer_write_int32(out, p->a_type);
-		buffer_write_int32(out, p->array.struct_type);
-		buffer_write_int32(out, p->array.rank);
-		buffer_write_int32(out, p->array.struct_refs);
-	}
-	buffer_write_int32(out, p->nr_vars);
-	for (int i = 0; i < p->nr_vars; i++) {
-		enum ain_data_type dt = variable_type(p, i, NULL, NULL);
-		const struct ain_type *option = struct_save_option(p, i);
-		bool ok;
-		if (option) {
-			int tag = p->values[i + 1].i;
-			buffer_write_int8(out, SV_OPTION);
-			buffer_write_int8(out, tag);
-			ok = tag == 1 || (tag == 0 && write_struct_value(out, p->values[i], option->data,
-						depth + 1, unsupported_member));
-		} else {
-			ok = write_struct_value(out, p->values[i], dt, depth + 1, unsupported_member);
-		}
-		if (!ok) {
-			if (!*unsupported_member && p->type == STRUCT_PAGE)
-				*unsupported_member = ain->structures[p->index].members[i].name;
-			return false;
-		}
-		if (option)
-			i++;
-	}
-	return true;
-}
-
 static bool struct_save_read_int(struct buffer *in, int *value)
 {
 	if (buffer_remaining(in) < 4)
@@ -789,10 +720,12 @@ static bool read_struct_value(struct buffer *in, union vm_value *value, enum ain
 		return false;
 	}
 	struct page *p = alloc_page(array ? ARRAY_PAGE : STRUCT_PAGE, index, count);
-	p->array.struct_type = element;
-	p->array.rank = saved_rank;
-	p->array.elem_slots = 0;
-	p->array.struct_refs = refs;
+	if (array) {
+		p->array.struct_type = element;
+		p->array.rank = saved_rank;
+		p->array.elem_slots = 0;
+		p->array.struct_refs = refs;
+	}
 	for (int i = 0; i < count; i++) {
 		int member, member_rank;
 		enum ain_data_type dt = variable_type(p, i, &member, &member_rank);
@@ -889,6 +822,556 @@ static void apply_struct_save(struct page *live, struct page *loaded)
 	}
 }
 
+/* Version 2 stores heap identities independently of VM heap indices.  Parsing
+ * never creates VM objects: malformed input cannot partially alter live state. */
+static const char struct_graph_magic[] = "XS4S\2";
+enum sg_kind { SG_STRING = 1, SG_STRUCT, SG_ARRAY, SG_NULL };
+enum sg_value { SG_INT, SG_REF, SG_CALLBACK, SG_NONE };
+struct sg_node {
+	int kind, slot;
+	struct page *page;
+	struct string *string;
+	uint8_t *tags;
+};
+struct sg_graph {
+	struct sg_node *nodes;
+	int count, capacity;
+	int *slots, *roots;
+	int nr_roots;
+};
+
+static void sg_free(struct sg_graph *g)
+{
+	for (int i = 0; i < g->count; i++) {
+		free_page(g->nodes[i].page);
+		if (g->nodes[i].string)
+			free_string(g->nodes[i].string);
+		free(g->nodes[i].tags);
+	}
+	free(g->nodes);
+	free(g->slots);
+	free(g->roots);
+}
+
+static const struct ain_type *sg_unwrap(const struct ain_type *t)
+{
+	for (int depth = 0; t && t->data == AIN_WRAP && depth < 16; depth++)
+		t = t->array_type;
+	return t && t->data != AIN_WRAP ? t : NULL;
+}
+
+static bool sg_interface(const struct ain_type *t)
+{
+	return t && (t->data == AIN_IFACE || t->data == AIN_IFACE_WRAP);
+}
+
+typedef bool (*sg_visit)(void *, struct page *, int, const struct ain_type *, int);
+
+static bool sg_walk_value(struct page *p, int i, const struct ain_type *decl,
+		sg_visit visit, void *context, int *width)
+{
+	const struct ain_type *t = sg_unwrap(decl);
+	if (!t)
+		return false;
+	bool optional = t->data == AIN_OPTION;
+	if (optional)
+		t = sg_unwrap(t->array_type);
+	if (!t || t->data == AIN_OPTION)
+		return false;
+	int payload = sg_interface(t) ? 2 : 1;
+	*width = payload + optional;
+	if (i + *width > p->nr_vars)
+		return false;
+	if (p->type == STRUCT_PAGE) {
+		for (int j = 1; j < *width; j++)
+			if (ain->structures[p->index].members[i + j].type.data != AIN_VOID)
+				return false;
+	}
+	int tag = optional ? p->values[i + payload].i : 0;
+	if (tag != 0 && tag != 1)
+		return false;
+	int kind;
+	if (optional && tag == 1) {
+		kind = SG_NONE;
+	} else if (t->data == AIN_DELEGATE) {
+		kind = SG_CALLBACK;
+	} else if (t->data == AIN_STRING || t->data == AIN_STRUCT || t->data == AIN_REF_STRUCT
+			|| sg_interface(t) || struct_save_array_type(t->data)) {
+		kind = SG_REF;
+	} else if (struct_save_scalar(t->data) || t->data == AIN_FUNC_TYPE) {
+		// Wrap<scalar> is a reference into a VM frame, not persistent data.
+		if (decl->data == AIN_WRAP)
+			return false;
+		kind = SG_INT;
+	} else {
+		return false;
+	}
+	if (!visit(context, p, i, t, kind))
+		return false;
+	struct ain_type integer = { .data = AIN_INT, .struc = -1 };
+	for (int j = 1; j < *width; j++)
+		if (!visit(context, p, i + j, &integer, SG_INT))
+			return false;
+	return true;
+}
+
+static bool sg_walk(struct page *p, sg_visit visit, void *context)
+{
+	if (p->type == STRUCT_PAGE) {
+		if (p->index < 0 || p->index >= ain->nr_structures ||
+				p->nr_vars != ain->structures[p->index].nr_members)
+			return false;
+		for (int i = 0; i < p->nr_vars;) {
+			int width;
+			if (!sg_walk_value(p, i, &ain->structures[p->index].members[i].type, visit, context, &width))
+				return false;
+			i += width;
+		}
+		return true;
+	}
+	if (p->type != ARRAY_PAGE || p->a_type == AIN_ARRAY || !struct_save_array_type(p->a_type)
+			|| p->array.rank < 1 || p->array.rank > 64 || p->array.elem_slots < 0
+			|| p->array.elem_slots > 3 || p->array.struct_type < -1
+			|| p->array.struct_type >= ain->nr_structures)
+		return false;
+	if (p->a_type == AIN_ARRAY_STRUCT && p->array.struct_type < 0)
+		return false;
+	if (p->array.struct_refs && p->a_type != AIN_ARRAY_STRUCT)
+		return false;
+	int stride = max(1, p->array.elem_slots);
+	struct ain_type t = { .data = p->array.rank > 1 ? p->a_type : array_type(p->a_type),
+		.struc = p->array.struct_type, .rank = p->array.rank - 1 };
+	if (p->array.rank > 1 && stride != 1)
+		return false;
+	if (p->array.rank == 1 && t.data == AIN_STRUCT && t.struc >= 0
+			&& ain->structures[t.struc].is_interface)
+		t.data = AIN_IFACE_WRAP;
+	int payload = sg_interface(&t) ? 2 : 1;
+	struct ain_type option = { .data = AIN_OPTION, .array_type = &t };
+	if ((stride != payload && stride != payload + 1) || p->nr_vars % stride)
+		return false;
+	for (int i = 0; i < p->nr_vars; i += stride) {
+		int width;
+		if (!sg_walk_value(p, i, stride == payload ? &t : &option, visit, context, &width))
+			return false;
+	}
+	return true;
+}
+
+static bool sg_assignable(int concrete, int declared)
+{
+	if (concrete < 0 || concrete >= ain->nr_structures || declared < 0 || declared >= ain->nr_structures)
+		return false;
+	if (concrete == declared)
+		return true;
+	const struct ain_struct *s = &ain->structures[concrete];
+	for (int i = 0; i < s->nr_interfaces; i++)
+		if (s->interfaces[i].struct_type == declared)
+			return true;
+	return false;
+}
+
+static bool sg_ref_type(struct sg_node *n, const struct ain_type *t, int offset)
+{
+	if (t->data == AIN_STRING)
+		return n->kind == SG_STRING;
+	if (t->data == AIN_STRUCT || t->data == AIN_REF_STRUCT || sg_interface(t)) {
+		if (n->kind != SG_STRUCT || !sg_assignable(n->page->index, t->struc))
+			return false;
+		if (sg_interface(t)) {
+			const struct ain_struct *s = &ain->structures[n->page->index];
+			for (int i = 0; i < s->nr_interfaces; i++)
+				if (s->interfaces[i].struct_type == t->struc && s->interfaces[i].vtable_offset == offset)
+					return true;
+			return n->page->index == t->struc && offset == 0;
+		}
+		return true;
+	}
+	if (!struct_save_array_type(t->data) || (n->kind != SG_ARRAY && n->kind != SG_NULL))
+		return false;
+	if (n->kind == SG_NULL)
+		return true;
+	struct page *p = n->page;
+	if ((t->rank > 0 && t->rank != p->array.rank) || (t->data != AIN_ARRAY && t->data != p->a_type))
+		return false;
+	if (t->data != AIN_ARRAY)
+		return t->struc < 0 || t->struc == p->array.struct_type;
+	const struct ain_type *element = sg_unwrap(t->array_type);
+	if (!element)
+		return false;
+	bool optional = element->data == AIN_OPTION;
+	if (optional)
+		element = sg_unwrap(element->array_type);
+	if (!element)
+		return false;
+	int width = (sg_interface(element) ? 2 : 1) + optional;
+	if (max(1, p->array.elem_slots) != width)
+		return false;
+	int data = sg_interface(element) || element->data == AIN_REF_STRUCT ? AIN_STRUCT : element->data;
+	if (data == AIN_ENUM || data == AIN_ENUM2)
+		return array_type(p->a_type) == AIN_INT && element->struc == p->array.struct_type;
+	return data == array_type(p->a_type) && (data != AIN_STRUCT || element->struc == p->array.struct_type);
+}
+
+static int sg_add(struct sg_graph *g, int slot)
+{
+	if (slot <= 0 || !heap_index_valid(slot))
+		return -1;
+	if (g->slots[slot])
+		return g->slots[slot] - 1;
+	if (g->count >= STRUCT_SAVE_MAX / 16)
+		return -1;
+	if (g->count == g->capacity) {
+		g->capacity = g->capacity ? g->capacity * 2 : 64;
+		g->nodes = xrealloc(g->nodes, g->capacity * sizeof(*g->nodes));
+	}
+	int id = g->count++;
+	g->nodes[id] = (struct sg_node){ .slot = slot };
+	g->slots[slot] = id + 1;
+	if (string_index_valid(slot)) {
+		g->nodes[id].kind = SG_STRING;
+		struct string *s = heap_get_string(slot);
+		g->nodes[id].string = make_string(s->text, s->size);
+	} else if (page_index_valid(slot)) {
+		struct page *p = heap_get_page(slot);
+		if (!p) {
+			g->nodes[id].kind = SG_NULL;
+		} else if (p->type == STRUCT_PAGE || p->type == ARRAY_PAGE) {
+			g->nodes[id].kind = p->type == STRUCT_PAGE ? SG_STRUCT : SG_ARRAY;
+			struct page *copy = alloc_page(p->type, p->index, p->nr_vars);
+			copy->array = p->array;
+			memcpy(copy->values, p->values, p->nr_vars * sizeof(*p->values));
+			g->nodes[id].page = copy;
+			g->nodes[id].tags = xcalloc(p->nr_vars, 1);
+		} else {
+			return -1;
+		}
+	} else {
+		return -1;
+	}
+	return id;
+}
+
+struct sg_context { struct sg_graph *g; int node; };
+static bool sg_capture_value(void *context, struct page *p, int i, const struct ain_type *t, int kind)
+{
+	struct sg_context *c = context;
+	int value = p->values[i].i;
+	if (kind == SG_REF && value != -1) {
+		int id = sg_add(c->g, value);
+		if (id < 0 || !sg_ref_type(&c->g->nodes[id], t, sg_interface(t) ? p->values[i + 1].i : 0))
+			return false;
+		value = id;
+	} else if (kind == SG_REF && !(t->data == AIN_STRUCT || t->data == AIN_REF_STRUCT || sg_interface(t))) {
+		return false;
+	} else if (kind == SG_NONE) {
+		value = -1;
+	} else if (kind == SG_CALLBACK) {
+		value = 0;
+	}
+	c->g->nodes[c->node].tags[i] = kind;
+	c->g->nodes[c->node].page->values[i].i = value;
+	return true;
+}
+
+static bool sg_write(struct buffer *out, const struct page *roots)
+{
+	struct sg_graph g = { .nr_roots = roots->nr_vars };
+	g.slots = xcalloc(heap_size, sizeof(*g.slots));
+	g.roots = xcalloc(g.nr_roots, sizeof(*g.roots));
+	bool ok = true;
+	for (int i = 0; ok && i < g.nr_roots; i++)
+		ok = (g.roots[i] = sg_add(&g, roots->values[i].i)) >= 0;
+	for (int i = 0; ok && i < g.count; i++) {
+		struct page *p = g.nodes[i].page;
+		if (p) {
+			// Read from the live page; the detached copy is rewritten to IDs.
+			struct sg_context c = { &g, i };
+			ok = sg_walk(heap_get_page(g.nodes[i].slot), sg_capture_value, &c);
+		}
+	}
+	if (ok) {
+		buffer_write_bytes(out, (const uint8_t *)struct_graph_magic, sizeof(struct_graph_magic));
+		buffer_write_int32(out, g.nr_roots);
+		buffer_write_int32(out, g.count);
+		for (int i = 0; i < g.nr_roots; i++)
+			buffer_write_int32(out, g.roots[i]);
+		for (int i = 0; i < g.count && out->index <= STRUCT_SAVE_MAX; i++) {
+			struct sg_node *n = &g.nodes[i];
+			buffer_write_int8(out, n->kind);
+			if (n->kind == SG_STRING) {
+				buffer_write_pascal_string(out, n->string);
+			} else if (n->page) {
+				struct page *p = n->page;
+				buffer_write_int32(out, p->index);
+				if (n->kind == SG_ARRAY) {
+					buffer_write_int32(out, p->array.struct_type);
+					buffer_write_int32(out, p->array.rank);
+					buffer_write_int32(out, p->array.elem_slots);
+					buffer_write_int32(out, p->array.struct_refs);
+				}
+				buffer_write_int32(out, p->nr_vars);
+				for (int j = 0; j < p->nr_vars; j++) {
+					buffer_write_int8(out, n->tags[j]);
+					buffer_write_int32(out, p->values[j].i);
+				}
+			}
+		}
+		ok = out->index <= STRUCT_SAVE_MAX;
+	}
+	sg_free(&g);
+	return ok;
+}
+
+static bool sg_validate_value(void *context, struct page *p, int i, const struct ain_type *t, int kind)
+{
+	struct sg_context *c = context;
+	int value = p->values[i].i;
+	if (c->g->nodes[c->node].tags[i] != kind)
+		return false;
+	if (kind == SG_REF) {
+		if (value == -1)
+			return t->data == AIN_STRUCT || t->data == AIN_REF_STRUCT || sg_interface(t);
+		return value >= 0 && value < c->g->count
+			&& sg_ref_type(&c->g->nodes[value], t, sg_interface(t) ? p->values[i + 1].i : 0);
+	}
+	return kind == SG_NONE ? value == -1 : kind != SG_CALLBACK || value == 0;
+}
+
+static bool sg_read(struct buffer *in, struct sg_graph *g, const struct page *roots)
+{
+	int node_count;
+	if (!struct_save_read_int(in, &g->nr_roots) || g->nr_roots != roots->nr_vars
+			|| !struct_save_read_int(in, &node_count) || node_count < g->nr_roots
+			|| node_count > STRUCT_SAVE_MAX / 16 || (size_t)node_count > buffer_remaining(in))
+		return false;
+	g->count = node_count;
+	g->nodes = xcalloc(g->count, sizeof(*g->nodes));
+	g->roots = xcalloc(g->nr_roots, sizeof(*g->roots));
+	for (int i = 0; i < g->nr_roots; i++) {
+		if (!struct_save_read_int(in, &g->roots[i]) || g->roots[i] < 0 || g->roots[i] >= g->count)
+			return false;
+		for (int j = 0; j < i; j++)
+			if (g->roots[i] == g->roots[j])
+				return false;
+	}
+	for (int i = 0; i < g->count; i++) {
+		struct sg_node *n = &g->nodes[i];
+		if (!buffer_remaining(in))
+			return false;
+		n->kind = buffer_read_u8(in);
+		int count, index, st = -1, rank = 0, stride = 0, refs = 0;
+		if (n->kind == SG_NULL)
+			continue;
+		if (n->kind == SG_STRING) {
+			if (!struct_save_read_int(in, &count) || count < 0 || (size_t)count > buffer_remaining(in))
+				return false;
+			n->string = make_string(buffer_strdata(in), count);
+			buffer_skip(in, count);
+			continue;
+		}
+		if ((n->kind != SG_STRUCT && n->kind != SG_ARRAY) || !struct_save_read_int(in, &index))
+			return false;
+		if (n->kind == SG_ARRAY && (!struct_save_read_int(in, &st) || !struct_save_read_int(in, &rank)
+				|| !struct_save_read_int(in, &stride) || !struct_save_read_int(in, &refs) || refs < 0 || refs > 1))
+			return false;
+		if (!struct_save_read_int(in, &count) || count < 0 || (size_t)count > buffer_remaining(in) / 5)
+			return false;
+		if (n->kind == SG_STRUCT && (index < 0 || index >= ain->nr_structures
+				|| count != ain->structures[index].nr_members))
+			return false;
+		n->page = alloc_page(n->kind == SG_STRUCT ? STRUCT_PAGE : ARRAY_PAGE, index, count);
+		n->page->array.struct_type = st;
+		n->page->array.rank = rank;
+		n->page->array.elem_slots = stride;
+		n->page->array.struct_refs = refs;
+		n->tags = xcalloc(count, 1);
+		for (int j = 0; j < count; j++) {
+			n->tags[j] = buffer_read_u8(in);
+			n->page->values[j].i = buffer_read_int32(in);
+		}
+	}
+	if (buffer_remaining(in))
+		return false;
+	for (int i = 0; i < g->nr_roots; i++) {
+		struct sg_node *n = &g->nodes[g->roots[i]];
+		if (n->kind != SG_STRUCT || n->page->index != heap_get_page(roots->values[i].i)->index)
+			return false;
+	}
+	for (int i = 0; i < g->count; i++) {
+		struct sg_context c = { g, i };
+		if (g->nodes[i].page && !sg_walk(g->nodes[i].page, sg_validate_value, &c))
+			return false;
+	}
+	// Reject unattached records; every allocated node must have a root owner.
+	int *queue = xcalloc(g->count, sizeof(*queue));
+	uint8_t *seen = xcalloc(g->count, 1);
+	int nr = 0;
+	for (int i = 0; i < g->nr_roots; i++) {
+		int id = g->roots[i];
+		seen[id] = 1;
+		queue[nr++] = id;
+	}
+	for (int i = 0; i < nr; i++) {
+		struct sg_node *n = &g->nodes[queue[i]];
+		for (int j = 0; n->page && j < n->page->nr_vars; j++) {
+			int id = n->page->values[j].i;
+			if (n->tags[j] == SG_REF && id >= 0 && !seen[id]) {
+				seen[id] = 1;
+				queue[nr++] = id;
+			}
+		}
+	}
+	free(queue);
+	free(seen);
+	return nr == g->count;
+}
+
+static bool sg_live_compatible(struct sg_node *n, int slot)
+{
+	if (slot <= 0 || !heap_index_valid(slot))
+		return false;
+	if (n->kind == SG_STRING)
+		return string_index_valid(slot);
+	if (!page_index_valid(slot))
+		return false;
+	struct page *p = heap_get_page(slot);
+	if (!p || !n->page)
+		return !p && n->kind == SG_NULL;
+	return p->type == n->page->type && p->index == n->page->index
+		&& (p->type == STRUCT_PAGE || (p->array.rank == n->page->array.rank
+			&& p->array.struct_type == n->page->array.struct_type
+			&& p->array.elem_slots == n->page->array.elem_slots));
+}
+
+static bool sg_live_tags(void *tags, struct page *p, int i, const struct ain_type *t, int kind)
+{
+	((uint8_t *)tags)[i] = kind;
+	return true;
+}
+
+/* Release discarded state with its actual ownership schema.  exit_unref's
+ * generic walk predates owning Wrap/Option members, so detach those edges
+ * before freeing a page.  Saved objects never run game destructors. */
+static void sg_unref(int slot);
+static bool sg_release_value(void *unused, struct page *p, int i, const struct ain_type *t, int kind)
+{
+	if (kind == SG_REF || kind == SG_CALLBACK) {
+		int slot = p->values[i].i;
+		p->values[i].i = -1;
+		sg_unref(slot);
+	} else if (kind == SG_NONE) {
+		p->values[i].i = -1;
+	}
+	return true;
+}
+
+static void sg_unref(int slot)
+{
+	if (slot <= 0 || !heap_index_valid(slot))
+		return;
+	if (heap[slot].ref == 1 && page_index_valid(slot)) {
+		struct page *p = heap_get_page(slot);
+		if (p && (p->type == STRUCT_PAGE || p->type == ARRAY_PAGE))
+			sg_walk(p, sg_release_value, NULL);
+	}
+	exit_unref(slot);
+}
+
+static void sg_apply(struct sg_graph *g, const struct page *roots)
+{
+	int *used = xcalloc(heap_size, sizeof(*used));
+	int *queue = xcalloc(g->count, sizeof(*queue));
+	int nr = 0;
+	for (int i = 0; i < g->nr_roots; i++) {
+		int id = g->roots[i], slot = roots->values[i].i;
+		g->nodes[id].slot = slot;
+		used[slot] = id + 1;
+		queue[nr++] = id;
+	}
+	// Value members anchor their existing objects before references are followed.
+	// Otherwise an earlier Wrap alias could steal the identity of an embedded
+	// Player when the live aliases have diverged since the save was written.
+	int embedded_cursor = 0;
+	for (int i = 0; i < nr; ) {
+		bool embedded = embedded_cursor < nr;
+		int current = embedded ? embedded_cursor++ : i++;
+		struct sg_node *n = &g->nodes[queue[current]];
+		struct page *live = page_index_valid(n->slot) ? heap_get_page(n->slot) : NULL;
+		uint8_t *live_tags = live ? xcalloc(live->nr_vars, 1) : NULL;
+		if (live && !sg_walk(live, sg_live_tags, live_tags)) {
+			free(live_tags);
+			continue;
+		}
+		for (int j = 0; n->page && live && j < min(n->page->nr_vars, live->nr_vars); j++) {
+			int id = n->page->values[j].i, slot = live->values[j].i;
+			bool value_member = live->type == STRUCT_PAGE
+				? (ain->structures[live->index].members[j].type.data == AIN_STRUCT
+					|| struct_save_array_type(ain->structures[live->index].members[j].type.data))
+				: !live->array.struct_refs;
+			if (embedded && !value_member)
+				continue;
+			if (n->tags[j] == SG_REF && live_tags[j] == SG_REF && id >= 0 && !g->nodes[id].slot
+					&& sg_live_compatible(&g->nodes[id], slot) && !used[slot]) {
+				g->nodes[id].slot = slot;
+				used[slot] = id + 1;
+				queue[nr++] = id;
+			}
+		}
+		free(live_tags);
+	}
+	free(used);
+	free(queue);
+	struct page **old = xcalloc(g->count, sizeof(*old));
+	for (int i = 0; i < g->count; i++) {
+		struct sg_node *n = &g->nodes[i];
+		if (n->slot) {
+			heap_ref(n->slot); // pin before replacing any old owner
+		} else if (n->kind == SG_STRING) {
+			n->slot = heap_alloc_string(make_string(n->string->text, n->string->size));
+		} else {
+			n->slot = heap_alloc_page(NULL);
+		}
+	}
+	for (int i = 0; i < g->count; i++) {
+		struct sg_node *n = &g->nodes[i];
+		if (!n->page) {
+			if (n->kind == SG_STRING) {
+				struct string *s = make_string(n->string->text, n->string->size);
+				heap_string_assign(n->slot, s);
+				free_string(s);
+			}
+			continue;
+		}
+		struct page *p = n->page;
+		old[i] = heap_get_page(n->slot);
+		for (int j = 0; j < p->nr_vars; j++) {
+			if (n->tags[j] == SG_REF && p->values[j].i >= 0) {
+				p->values[j].i = g->nodes[p->values[j].i].slot;
+				heap_ref(p->values[j].i);
+			} else if (n->tags[j] == SG_CALLBACK) {
+				if (old[i] && j < old[i]->nr_vars) {
+					p->values[j] = old[i]->values[j];
+					heap_ref(p->values[j].i);
+				} else {
+					p->values[j].i = heap_alloc_page(NULL);
+				}
+			}
+		}
+		heap_set_page(n->slot, p);
+		n->page = NULL;
+	}
+	for (int i = 0; i < g->count; i++) {
+		if (old[i]) {
+			sg_walk(old[i], sg_release_value, NULL);
+			free_page(old[i]);
+		}
+	}
+	for (int i = 0; i < g->count; i++)
+		sg_unref(g->nodes[i].slot); // release staging pins, graph edges now own nodes
+	free(old);
+}
+
 bool struct_save_file(const char *filename, const struct page *roots, bool save_folder, bool load)
 {
 	if (!*filename || !struct_save_valid_list(roots))
@@ -897,21 +1380,36 @@ bool struct_save_file(const char *filename, const struct page *roots, bool save_
 	bool ok = true;
 	if (!load) {
 		struct buffer out = {0};
-		const char *unsupported_member = NULL;
-		buffer_write_bytes(&out, (const uint8_t *)struct_save_magic, sizeof(struct_save_magic));
-		buffer_write_int32(&out, roots->nr_vars);
-		for (int i = 0; ok && i < roots->nr_vars; i++)
-			ok = write_struct_value(&out, roots->values[i], AIN_STRUCT, 0, &unsupported_member);
+		ok = sg_write(&out, roots);
 		if (!ok)
-			WARNING("Cannot serialize %s: unsupported structure field %s",
-				display_utf0(path), unsupported_member ? display_sjis0(unsupported_member) : "(root)");
+			WARNING("Cannot serialize structure graph: %s", display_utf0(path));
 		ok = ok && out.index <= STRUCT_SAVE_MAX && struct_save_path_write(path, out.buf, out.index);
 		free(out.buf);
+		// CASConfigData serializes script settings, while native mixer gains
+		// live outside that graph (the original engine persists them itself).
+		// Snapshot only at the explicit settings-save boundary, not on fades.
+		if (ok && save_folder && roots->nr_vars == 1) {
+			struct page *root = heap_get_page(roots->values[0].i);
+			if (root && root->type == STRUCT_PAGE &&
+					!strcmp(ain->structures[root->index].name, "CASConfigData"))
+				ok = mixer_save_preferences();
+		}
 	} else {
 		off_t disk_size = file_size(path);
 		size_t len = 0;
 		uint8_t *data = disk_size > 0 && disk_size <= STRUCT_SAVE_MAX ? file_read(path, &len) : NULL;
 		struct buffer in;
+		buffer_init(&in, data, len);
+		if (data && buffer_check_bytes(&in, struct_graph_magic, sizeof(struct_graph_magic))) {
+			struct sg_graph graph = {0};
+			ok = sg_read(&in, &graph, roots);
+			if (ok)
+				sg_apply(&graph, roots);
+			sg_free(&graph);
+			free(data);
+			free(path);
+			return ok;
+		}
 		buffer_init(&in, data, len);
 		int count;
 		ok = data && len <= STRUCT_SAVE_MAX && buffer_check_bytes(&in, struct_save_magic, sizeof(struct_save_magic))

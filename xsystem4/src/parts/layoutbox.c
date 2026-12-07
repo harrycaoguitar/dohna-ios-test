@@ -49,6 +49,7 @@ void PE_SetComponentMargin(int parts_no, int top, int bottom, int left, int righ
 	parts->margin_bottom = bottom;
 	parts->margin_left = left;
 	parts->margin_right = right;
+	parts_layout_changed(parts);
 }
 
 int PE_GetComponentMarginTop(int parts_no)
@@ -78,6 +79,7 @@ void PE_SetLayoutBoxLayoutType(int parts_no, int type)
 	if (lb->layout_type != type) {
 		lb->layout_type = type;
 		parts_component_dirty(parts);
+		parts_layout_changed(parts);
 	}
 }
 
@@ -94,6 +96,7 @@ void PE_SetLayoutBoxReturn(int parts_no, bool return_flag, int return_size)
 	lb->wrap = return_flag;
 	lb->wrap_size = return_size;
 	parts_component_dirty(parts);
+	parts_layout_changed(parts);
 }
 
 bool PE_IsLayoutBoxReturn(int parts_no)
@@ -133,6 +136,7 @@ void PE_set_layoutbox_padding(int parts_no, int top, int bottom, int left, int r
 	lb->padding_left = left;
 	lb->padding_right = right;
 	parts_component_dirty(parts);
+	parts_layout_changed(parts);
 }
 
 int PE_get_layoutbox_padding_top(int parts_no)
@@ -159,8 +163,24 @@ int PE_get_layoutbox_padding_right(int parts_no)
 	return lb ? lb->padding_right : 0;
 }
 
+static void parts_layout_calc_size_horizontal(struct parts_layoutbox *lb, struct parts *parts,
+		int *out_w, int *out_h);
+static void parts_layout_calc_size_vertical(struct parts_layoutbox *lb, struct parts *parts,
+		int *out_w, int *out_h);
+
 static void parts_get_layout_size(struct parts *parts, int *w, int *h)
 {
+	if (parts->type == PARTS_TYPE_LAYOUTBOX) {
+		struct parts_layoutbox *lb = parts->widget.layoutbox;
+		if (lb->layout_type == PARTS_LAYOUT_HORIZONTAL) {
+			parts_layout_calc_size_horizontal(lb, parts, w, h);
+			return;
+		}
+		if (lb->layout_type == PARTS_LAYOUT_VERTICAL) {
+			parts_layout_calc_size_vertical(lb, parts, w, h);
+			return;
+		}
+	}
 	struct parts_sprite *sprite = &parts->sprites[parts->state];
 	if (sprite->type == PARTS_SPRITE_FLAT && sprite->flat.flat) {
 		// The layout size of Flat is specified in the header, and this may
@@ -180,6 +200,8 @@ static void parts_layout_calc_size_horizontal(struct parts_layoutbox *lb, struct
 	int row_w = 0, max_row_w = 0, max_row_h = 0, total_h = 0;
 	struct parts *child;
 	PARTS_FOREACH_CHILD(child, parts) {
+		if (!child->local.show)
+			continue;
 		int child_w, child_h;
 		parts_get_layout_size(child, &child_w, &child_h);
 		int cw = child->margin_left + child_w + child->margin_right;
@@ -209,6 +231,8 @@ static void parts_layout_calc_size_vertical(struct parts_layoutbox *lb, struct p
 	int col_h = 0, max_col_h = 0, max_col_w = 0, total_w = 0;
 	struct parts *child;
 	PARTS_FOREACH_CHILD(child, parts) {
+		if (!child->local.show)
+			continue;
 		int child_w, child_h;
 		parts_get_layout_size(child, &child_w, &child_h);
 		int cw = child->margin_left + child_w + child->margin_right;
@@ -246,73 +270,62 @@ void parts_do_layout(struct parts *parts)
 		parts_layout_calc_size_vertical(lb, parts, &total_w, &total_h);
 
 	int align = lb->align;
-	bool is_left   = (align == 1 || align == 4 || align == 7);
 	bool is_right  = (align == 3 || align == 6 || align == 9);
-	bool is_top    = (align == 1 || align == 2 || align == 3);
 	bool is_bottom = (align == 7 || align == 8 || align == 9);
 
-	int start_x = (is_left ? lb->padding_left : -lb->padding_right)
-		+ parts_align_x(align, total_w) - parts_align_x(parts->origin_mode, total_w);
-	int start_y = (is_top ? lb->padding_top : -lb->padding_bottom)
-		+ parts_align_y(align, total_h) - parts_align_y(parts->origin_mode, total_h);
-
-	int x_dir = is_right ? -1 : 1;
-	int y_dir = is_bottom ? -1 : 1;
-
-	int cur_x = start_x;
-	int cur_y = start_y;
-	int max_cross = 0;
-
+	int left = -parts_align_x(parts->origin_mode, total_w) + lb->padding_left;
+	int top = -parts_align_y(parts->origin_mode, total_h) + lb->padding_top;
+	int right = total_w - parts_align_x(parts->origin_mode, total_w) - lb->padding_right;
+	int bottom = total_h - parts_align_y(parts->origin_mode, total_h) - lb->padding_bottom;
+	bool horizontal = lb->layout_type == PARTS_LAYOUT_HORIZONTAL;
+	int cross_cursor = horizontal ? (is_bottom ? bottom : top) : (is_right ? right : left);
+	// Measure each wrapped row/column before positioning its contents, so
+	// center/bottom/right alignment uses that line's full cross-axis extent.
 	struct parts *child;
-	PARTS_FOREACH_CHILD(child, parts) {
-		int child_w, child_h;
-		parts_get_layout_size(child, &child_w, &child_h);
-		int cw = child->margin_left + child_w + child->margin_right;
-		int ch = child->margin_top + child_h + child->margin_bottom;
-
-		// The layout box forces the child's origin_mode to match its own align.
-		if (child->origin_mode != align) {
-			child->origin_mode = align;
-			parts_recalculate_hitbox(child);
-		}
-
-		if (lb->layout_type == PARTS_LAYOUT_HORIZONTAL) {
-			if (lb->wrap && abs((cur_x + cw * x_dir) - start_x) > lb->wrap_size
-					&& max_cross > 0) {
-				cur_y += max_cross * y_dir;
-				max_cross = 0;
-				cur_x = start_x;
+	for (child = TAILQ_FIRST(&parts->children); child;) {
+		struct parts *end = child;
+		int main_size = 0, cross_size = 0;
+		bool have_child = false;
+		while (end) {
+			if (end->local.show) {
+				int w, h;
+				parts_get_layout_size(end, &w, &h);
+				int cw = end->margin_left + w + end->margin_right;
+				int ch = end->margin_top + h + end->margin_bottom;
+				int main = horizontal ? cw : ch;
+				if (lb->wrap && have_child && main_size + main > lb->wrap_size)
+					break;
+				main_size += main;
+				cross_size = max(cross_size, horizontal ? ch : cw);
+				have_child = true;
 			}
-		} else {
-			if (lb->wrap && abs((cur_y + ch * y_dir) - start_y) > lb->wrap_size
-					&& max_cross > 0) {
-				cur_x += max_cross * x_dir;
-				max_cross = 0;
-				cur_y = start_y;
+			end = TAILQ_NEXT(end, child_list_entry);
+		}
+		int cross_start = cross_cursor - ((horizontal ? is_bottom : is_right) ? cross_size : 0);
+		int main_cursor = horizontal ? (is_right ? right : left) : (is_bottom ? bottom : top);
+		for (; child != end; child = TAILQ_NEXT(child, child_list_entry)) {
+			if (!child->local.show)
+				continue;
+			int w, h;
+			parts_get_layout_size(child, &w, &h);
+			int cw = child->margin_left + w + child->margin_right;
+			int ch = child->margin_top + h + child->margin_bottom;
+			int x = horizontal ? main_cursor - (is_right ? cw : 0)
+				: cross_start + parts_align_x(align, cross_size - cw);
+			int y = horizontal ? cross_start + parts_align_y(align, cross_size - ch)
+				: main_cursor - (is_bottom ? ch : 0);
+			x += child->margin_left + parts_align_x(align, w);
+			y += child->margin_top + parts_align_y(align, h);
+			// Layout alignment defines the child's anchor, including nested
+			// boxes whose measured bounds have no drawable sprite of their own.
+			if (child->origin_mode != align || child->local.pos.x != x || child->local.pos.y != y) {
+				child->origin_mode = align;
+				child->local.pos = (Point){x, y};
+				parts_recalculate_hitbox(child);
+				parts_component_dirty(child);
 			}
+			main_cursor += horizontal ? (is_right ? -cw : cw) : (is_bottom ? -ch : ch);
 		}
-
-		// margin offset depends on alignment direction
-		int mx = is_left ? child->margin_left : is_right ? -child->margin_right : 0;
-		int my = is_top ? child->margin_top : is_bottom ? -child->margin_bottom : 0;
-
-		int pos_x = cur_x + mx;
-		int pos_y = cur_y + my;
-		if (child->local.pos.x != pos_x || child->local.pos.y != pos_y) {
-			child->local.pos.x = pos_x;
-			child->local.pos.y = pos_y;
-			parts_recalculate_hitbox(child);
-			parts_component_dirty(child);
-		}
-
-		if (lb->layout_type == PARTS_LAYOUT_HORIZONTAL) {
-			cur_x += cw * x_dir;
-			if (ch > max_cross)
-				max_cross = ch;
-		} else {
-			cur_y += ch * y_dir;
-			if (cw > max_cross)
-				max_cross = cw;
-		}
+		cross_cursor += (horizontal ? is_bottom : is_right) ? -cross_size : cross_size;
 	}
 }

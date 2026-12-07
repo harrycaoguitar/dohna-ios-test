@@ -181,30 +181,36 @@ static void parts_render_text(struct parts *parts, struct parts_text *t)
 	set_draw_filter_blend_func(parts->draw_filter);
 	SDL_Rect surface = t->common.surface_area;
 	bool clipped = surface.w > 0 && surface.h > 0;
-	int y = 0;
-	for (int i = 0; i < t->nr_lines; i++) {
-		struct parts_text_line *line = &t->lines[i];
-		float x = 0;
-		for (int j = 0; j < line->nr_chars; j++) {
-			struct parts_text_char *ch = &line->chars[j];
-			int gx = lroundf(x) - ch->off.x;
-			int gy = y - ch->off.y;
-			x += ch->advance;
-			Rectangle r = { 0, 0, ch->t.w, ch->t.h };
-			if (clipped) {
-				SDL_Rect clip = { surface.x - gx, surface.y - gy, surface.w, surface.h };
-				if (!SDL_IntersectRect(&r, &clip, &r))
+	// All outlines precede all cores, including separately appended styles.
+	for (int pass = 0; pass < 2; pass++) {
+		int y = 0;
+		for (int i = 0; i < t->nr_lines; i++) {
+			struct parts_text_line *line = &t->lines[i];
+			float x = 0;
+			for (int j = 0; j < line->nr_chars; j++) {
+				struct parts_text_char *ch = &line->chars[j];
+				int gx = lroundf(x) - ch->off.x;
+				int gy = y - ch->off.y;
+				x += ch->advance;
+				Texture *texture = pass ? &ch->t : &ch->edge;
+				if (!texture->handle)
 					continue;
+				Rectangle r = { 0, 0, texture->w, texture->h };
+				if (clipped) {
+					SDL_Rect clip = { surface.x - gx, surface.y - gy, surface.w, surface.h };
+					if (!SDL_IntersectRect(&r, &clip, &r))
+						continue;
+				}
+				mat4 mw_transform;
+				glm_mat4_copy(base, mw_transform);
+				glm_translate(mw_transform, (vec3){ gx, gy, 0 });
+				glm_scale(mw_transform, (vec3){ texture->w, texture->h, 1 });
+				mw_transform[0][2] = mw_transform[1][2] = mw_transform[2][2] = mw_transform[3][2] = 0.0f;
+				parts_render_texture(texture, mw_transform, &r, blend_rate, add_color,
+						multiply_color, parts->draw_filter, parts->global.alpha_clipper_parts_no);
 			}
-			mat4 mw_transform;
-			glm_mat4_copy(base, mw_transform);
-			glm_translate(mw_transform, (vec3){ gx, gy, 0 });
-			glm_scale(mw_transform, (vec3){ ch->t.w, ch->t.h, 1 });
-			mw_transform[0][2] = mw_transform[1][2] = mw_transform[2][2] = mw_transform[3][2] = 0.0f;
-			parts_render_texture(&ch->t, mw_transform, &r, blend_rate, add_color,
-					multiply_color, parts->draw_filter, parts->global.alpha_clipper_parts_no);
+			y += (int)line->height + t->line_space;
 		}
-		y += (int)line->height + t->line_space;
 	}
 	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
 }
@@ -256,7 +262,13 @@ static void parts_render_cg(struct parts *parts, struct parts_common *common)
 		parts->global.multiply_color.g / 255.0f,
 		parts->global.multiply_color.b / 255.0f,
 	};
-	parts_render_texture(&common->texture, mw_transform, &r, parts->global.alpha / 255.0,
+	float blend_rate = parts->global.alpha / 255.0f;
+	if (parts->msgwin) {
+		// Window appearance settings affect its artwork, not its text child.
+		blend_rate *= parts->msgwin->alpha_rate;
+		glm_vec3_scale(multiply_color, parts->msgwin->mul_color_rate, multiply_color);
+	}
+	parts_render_texture(&common->texture, mw_transform, &r, blend_rate,
 			add_color, multiply_color, parts->draw_filter,
 			parts->global.alpha_clipper_parts_no);
 
@@ -690,8 +702,11 @@ void parts_render(struct parts *parts)
 {
 	if (!parts_is_visible(parts))
 		return;
-	if (parts->linked_to >= 0 && !parts_get(parts->linked_to)->is_hovered)
-		return;
+	if (parts->linked_to >= 0) {
+		struct parts *link = parts_try_get(parts->linked_to);
+		if (!link || !link->is_hovered)
+			return;
+	}
 
 	Rectangle clip;
 	if (!parts_get_clip_rect(parts, &clip)) {
@@ -748,6 +763,13 @@ void parts_sp_render(struct sprite *sp)
 }
 
 static bool pe_dirty = false;
+
+bool parts_render_exchange_dirty(bool dirty)
+{
+	bool old = pe_dirty;
+	pe_dirty = dirty;
+	return old;
+}
 
 void parts_render_update(void)
 {

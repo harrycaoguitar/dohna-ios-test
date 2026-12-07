@@ -23,6 +23,10 @@
 #include "vm/heap.h"
 #include "vm/page.h"
 #include "parts.h"
+#include "parts/parts_internal.h"
+#include "movie.h"
+#include "sact.h"
+#include "sprite.h"
 #include "hll.h"
 
 static void PartsEngine_ModuleInit(void)
@@ -43,8 +47,15 @@ static void PartsEngine_Update(int passed_time, bool is_skip, bool message_windo
 static void PartsEngine_UpdateComponent_v43(int passed_time, int scaled_passed_time,
 		bool message_window_show, float mul_color_rate, float alpha_rate)
 {
-	(void)mul_color_rate;
-	(void)alpha_rate;
+	struct parts *part;
+	PARTS_LIST_FOREACH(part) {
+		if (!part->msgwin) continue;
+		float mul = fminf(1, fmaxf(0, mul_color_rate));
+		float alpha = fminf(1, fmaxf(0, alpha_rate));
+		if (part->msgwin->mul_color_rate != mul || part->msgwin->alpha_rate != alpha) {
+			part->msgwin->mul_color_rate = mul; part->msgwin->alpha_rate = alpha; parts_dirty(part);
+		}
+	}
 	static uint32_t last_frame_ms = 0;
 	uint32_t now = SDL_GetTicks();
 	if (last_frame_ms && now - last_frame_ms < 16) {
@@ -145,45 +156,43 @@ static float PartsEngine_GetLayoutBoxReturnSize_float(int parts_no)
 	return PE_GetLayoutBoxReturnSize(parts_no);
 }
 
-static void PartsEngine_add_construction_process(int parts_no, int state, union vm_value *ints,
-		union vm_value *floats, union vm_value *strings)
+static void PartsEngine_add_construction_process_positions(int parts_no, int state, union vm_value *ints,
+		unsigned nr_ints, union vm_value *floats, union vm_value *strings, bool extended,
+		const int *positions, unsigned nr_positions)
 {
+	/* Canonical indices are the legacy layout, which has no A2 at slot 19. */
+#define CP_INT(n) ((unsigned)((n) + ((n) >= 19 && extended)) < nr_ints ? ints[(n) + ((n) >= 19 && extended)].i : 0)
 	struct parts_cp_command cmd = {
-		.type        = ints[0].i,
-		.interp_type = ints[1].i,
-		.sx          = ints[2].i,
-		.sy          = ints[3].i,
-		.sw          = ints[4].i,
-		.sh          = ints[5].i,
-		.dx          = ints[6].i,
-		.dy          = ints[7].i,
-		.dw          = ints[10].i,
-		.dh          = ints[11].i,
-		.r           = ints[12].i,
-		.g           = ints[13].i,
-		.b           = ints[14].i,
-		.a           = ints[15].i,
-		.char_space  = ints[19].i,
-		.line_space  = ints[20].i,
-		.font_type   = ints[21].i,
-		.font_size   = ints[22].i,
-		.font_r      = ints[23].i,
-		.font_g      = ints[24].i,
-		.font_b      = ints[25].i,
-		.edge_r      = ints[26].i,
-		.edge_g      = ints[27].i,
-		.edge_b      = ints[28].i,
-		.full_size   = ints[29].i,
+		.type = CP_INT(0), .interp_type = CP_INT(1),
+		.sx = CP_INT(2), .sy = CP_INT(3), .sw = CP_INT(4), .sh = CP_INT(5),
+		.dx = CP_INT(6), .dy = CP_INT(7), .dx2 = CP_INT(8), .dy2 = CP_INT(9),
+		.dw = CP_INT(10), .dh = CP_INT(11),
+		.r = CP_INT(12), .g = CP_INT(13), .b = CP_INT(14), .a = CP_INT(15),
+		.r2 = CP_INT(16), .g2 = CP_INT(17), .b2 = CP_INT(18), .a2 = extended ? ints[19].i : 0,
+		.char_space = CP_INT(19), .line_space = CP_INT(20), .font_type = CP_INT(21), .font_size = CP_INT(22),
+		.font_r = CP_INT(23), .font_g = CP_INT(24), .font_b = CP_INT(25),
+		.edge_r = CP_INT(26), .edge_g = CP_INT(27), .edge_b = CP_INT(28), .full_size = CP_INT(29),
+		.blur = CP_INT(30), .radius_x = CP_INT(31), .radius_y = CP_INT(32), .line_width = CP_INT(33),
+		.round_edge = CP_INT(34), .round_corner = CP_INT(35), .angle = CP_INT(36),
+		.start_angle = CP_INT(37), .sweep_angle = CP_INT(38),
 		.bold_weight = floats[0].f,
 		.edge_weight = floats[1].f,
 		.text        = heap_get_string(strings[0].i),
 		.cg_name     = heap_get_string(strings[1].i),
+		.positions = positions, .nr_positions = nr_positions,
 	};
+#undef CP_INT
 	PE_add_construct_process(parts_no, state, &cmd);
 }
 
+static void PartsEngine_add_construction_process(int parts_no, int state, union vm_value *ints,
+		unsigned nr_ints, union vm_value *floats, union vm_value *strings, bool extended)
+{
+	PartsEngine_add_construction_process_positions(parts_no,state,ints,nr_ints,floats,strings,extended,NULL,0);
+}
+
 static void PartsEngine_AddPartsConstructionProcess(int parts_no, struct page **ints,
-		struct page **floats, struct page **strings, possibly_unused struct page **positions, int state)
+		struct page **floats, struct page **strings, struct page **positions, int state)
 {
 	if (!ints || !*ints || (*ints)->nr_vars < 30 ||
 			!floats || !*floats || (*floats)->nr_vars < 2 ||
@@ -191,14 +200,16 @@ static void PartsEngine_AddPartsConstructionProcess(int parts_no, struct page **
 		WARNING("Invalid construction process argument arrays");
 		return;
 	}
-	union vm_value args[30];
-	// The extended System 4.3 array inserts A2 after the second RGB
-	// triplet. Every following field (including the font size) moves.
-	int extended = (*ints)->nr_vars >= 31;
-	for (int i = 0; i < 30; i++)
-		args[i] = (*ints)->values[i + (i >= 19 ? extended : 0)];
-	PartsEngine_add_construction_process(parts_no, state, args, (*floats)->values,
-			(*strings)->values);
+	unsigned count=positions && *positions ? (*positions)->nr_vars : 0;
+	int *coords=NULL;
+	if (count && count<=2*PARTS_MAX_POLYGON_POINTS &&
+			(*positions)->type==ARRAY_PAGE && (*positions)->index==AIN_ARRAY_INT) {
+		coords=xcalloc(count,sizeof(int));
+		for (unsigned i=0;i<count;i++) coords[i]=(*positions)->values[i].i;
+	}
+	PartsEngine_add_construction_process_positions(parts_no, state, (*ints)->values, (*ints)->nr_vars,
+			(*floats)->values, (*strings)->values, (*ints)->nr_vars >= 31,coords,count);
+	free(coords);
 }
 
 // Rance9 predates the layer functions at func_id 3-5.  Use the numbering from
@@ -431,7 +442,7 @@ static int PartsEngine_PartsFunc(int func_id, struct page **array_int,
 		REQUIRE_INTS(32);
 		REQUIRE_FLOATS(2);
 		REQUIRE_STRINGS(2);
-		PartsEngine_add_construction_process(ints[0].i, ints[1].i, ints + 2, floats, strings);
+		PartsEngine_add_construction_process(ints[0].i, ints[1].i, ints + 2, nr_ints - 2, floats, strings, false);
 		return 1;
 	case 165:  // bool InitPartsMovie(int parts_no, int width, int height, int bg_r, int bg_g, int bg_b, int state)
 		REQUIRE_INTS(8);
@@ -501,36 +512,14 @@ static struct string *PartsEngine_Parts_GetPartsCGName(int parts_no, int state)
 }
 
 // System 4.3 MessageWindow support (backed by a child PARTS_SPRITE_TEXT part)
-#define MAX_MSG_WINDOWS 16
-struct pe_msgwin {
-	int parts_no;
-	int text_no;
-	int area_x, area_y, area_w, area_h;
-	int font_face, font_size;
-	int fr, fg, fb;
-	float bold_weight;
-	int er, eg, eb;
-	float edge_weight;
-	int char_space, line_space;
-	int speed;
-	bool wrapping;
-	bool fixed;
-	struct string *text;
-	struct string *cg_name;
-};
-static struct pe_msgwin pe_msgwins[MAX_MSG_WINDOWS];
-static int pe_msgwin_count = 0;
-
 static struct pe_msgwin *pe_get_msgwin(int parts_no, bool create)
 {
-	for (int i = 0; i < pe_msgwin_count; i++) {
-		if (pe_msgwins[i].parts_no == parts_no)
-			return &pe_msgwins[i];
-	}
-	if (!create || pe_msgwin_count >= MAX_MSG_WINDOWS)
+	struct parts *parts = create ? parts_get(parts_no) : parts_try_get(parts_no);
+	if (!parts)
 		return NULL;
-	struct pe_msgwin *mw = &pe_msgwins[pe_msgwin_count++];
-	memset(mw, 0, sizeof(*mw));
+	if (parts->msgwin || !create)
+		return parts->msgwin;
+	struct pe_msgwin *mw = parts->msgwin = xcalloc(1, sizeof(*mw));
 	mw->parts_no = parts_no;
 	mw->text_no = -1;
 	mw->area_x = 180;
@@ -541,6 +530,7 @@ static struct pe_msgwin *pe_get_msgwin(int parts_no, bool create)
 	mw->font_size = 28;
 	mw->fr = 255; mw->fg = 255; mw->fb = 255;
 	mw->edge_weight = 1.5f;
+	mw->mul_color_rate = mw->alpha_rate = 1;
 	mw->line_space = 8;
 	mw->wrapping = true;
 	mw->fixed = true;
@@ -551,22 +541,29 @@ static struct pe_msgwin *pe_get_msgwin(int parts_no, bool create)
 
 static void pe_msgwin_ensure_text_part(struct pe_msgwin *mw)
 {
-	if (mw->text_no <= 0 || !PE_IsExist(mw->text_no)) {
+	struct parts *text = mw->text_no > 0 ? parts_try_get(mw->text_no) : NULL;
+	if (!text || text->sprites[0].type != PARTS_SPRITE_TEXT
+			|| (AIN_VERSION_GTE(ain, 14, 0) && (!text->parent || text->parent->no != mw->parts_no))) {
 		mw->text_no = PE_GetFreeNumber();
 		PE_SetComponentType(mw->text_no, 21, 1);
 		PE_SetPartsOriginPosMode(mw->text_no, 1);
 		PE_SetShow(mw->text_no, true);
 		PE_SetPassCursor(mw->text_no, true);
 	}
-	int parent = PE_GetParentPartsNumber(mw->parts_no);
-	if (parent > 0) {
+	if (AIN_VERSION_GTE(ain, 14, 0)) {
+		// Message text is positioned in the window image, including its
+		// origin and inherited scale (the settings preview is 0.66 scale).
+		struct parts *window = parts_get(mw->parts_no);
+		struct parts_common *c = &window->sprites[window->state].common;
+		PE_SetParentPartsNumber(mw->text_no, mw->parts_no);
+		PE_SetPos(mw->text_no, mw->area_x + c->origin_offset.x, mw->area_y + c->origin_offset.y);
+		PE_SetZ(mw->text_no, 1);
+	} else {
+		int parent = PE_GetParentPartsNumber(mw->parts_no);
 		PE_SetParentPartsNumber(mw->text_no, parent);
 		PE_SetPos(mw->text_no, mw->area_x, mw->area_y);
-	} else {
-		PE_SetParentPartsNumber(mw->text_no, 0);
-		PE_SetPos(mw->text_no, mw->area_x, mw->area_y);
+		PE_SetZ(mw->text_no, PE_GetPartsZ(mw->parts_no) + 2);
 	}
-	PE_SetZ(mw->text_no, PE_GetPartsZ(mw->parts_no) + 2);
 }
 
 // This backend creates GL textures on the render thread. Synchronous
@@ -593,8 +590,8 @@ void PartsEngine_SetMessageWindowCGName(int no, struct string *name)
 		free_string(mw->cg_name);
 		mw->cg_name = string_ref(name);
 	}
-	if (name && name->size > 0)
-		PE_SetPartsCG(no, name, 0, 1);
+	if (name && name->size > 0 && PE_SetPartsCG(no, name, 0, 1) && mw && mw->text_no > 0)
+		pe_msgwin_ensure_text_part(mw);
 }
 
 static struct string *PartsEngine_GetMessageWindowCGName(int no)
@@ -609,7 +606,7 @@ void PartsEngine_SetMessageWindowTextArea(int no, int x, int y, int w, int h)
 	if (!mw) return;
 	mw->area_x = x; mw->area_y = y; mw->area_w = w; mw->area_h = h;
 	if (mw->text_no > 0 && PE_IsExist(mw->text_no)) {
-		PE_SetPos(mw->text_no, x, y);
+		pe_msgwin_ensure_text_part(mw);
 		if (w > 0 && h > 0)
 			PE_SetPartsTextSurfaceArea(mw->text_no, 0, 0, w, h, 1);
 	}
@@ -663,7 +660,7 @@ void PartsEngine_SetMessageWindowTextSpace(int no, int char_space, int line_spac
 	mw->line_space = line_space;
 }
 
-static void PartsEngine_SetMessageWindowText(int no, struct string *text, int msg_num,
+void PartsEngine_SetMessageWindowText(int no, struct string *text, int msg_num,
 		struct string *func_name, int ver, int step)
 {
 	(void)msg_num; (void)func_name; (void)ver; (void)step;
@@ -724,11 +721,118 @@ static bool PartsEngine_IsEnableMessageWindowTextWrapping(int no)
 	return mw ? mw->wrapping : true;
 }
 
+static void PartsEngine_AddChild(int parent_no, int child_no)
+{
+	// Modern AddChild(Number, ChildNumber) uses the same inherited transform
+	// and input hierarchy as SetParentPartsNumber(ChildNumber, Number).
+	PE_SetParentPartsNumber(child_no,parent_no);
+}
+
+static struct parts_movie *try_get_parts_movie(int parts_no, int state)
+{
+	if (!parts_state_valid(--state)) return NULL;
+	struct parts *parts = parts_try_get(parts_no);
+	return parts && parts->sprites[state].type == PARTS_SPRITE_MOVIE
+		? &parts->sprites[state].movie : NULL;
+}
+
+static bool PartsEngine_CreatePartsMovie(int parts_no, struct string *filename,
+		int sound_id, int sound_group, int red, int green, int blue, int state)
+{
+	if (!parts_state_valid(state - 1) || !filename || !filename->size) return false;
+	struct parts *parts = parts_try_get(parts_no);
+	// Release the prior channel before installing a new movie with the same sound ID.
+	if (parts && parts->sprites[state-1].type == PARTS_SPRITE_MOVIE)
+		parts_sprite_reset(&parts->sprites[state-1], PARTS_SPRITE_NONE);
+	struct movie_context *mc = movie_load_apeg(filename->text, sound_id, sound_group);
+	if (!mc) return false;
+	// APEG callers use studio YCbCr black as the initial surface color.
+	if (red == 16 && green == 128 && blue == 128) red = green = blue = 0;
+	if (!PE_init_parts_movie(parts_no, movie_get_width(mc), movie_get_height(mc),
+			red, green, blue, state)) {
+		movie_free(mc);
+		return false;
+	}
+	struct parts_movie *movie = try_get_parts_movie(parts_no, state);
+	movie->mc = mc;
+	if (!movie_draw(mc, sact_try_get_sprite(movie->sprite_no))) {
+		parts_sprite_reset(&parts_try_get(parts_no)->sprites[state-1], PARTS_SPRITE_NONE);
+		return false;
+	}
+	parts_dirty(parts_try_get(parts_no));
+	return true;
+}
+
+static bool PartsEngine_ReleasePartsMovie(int parts_no, int state)
+{
+	struct parts_movie *movie = try_get_parts_movie(parts_no, state);
+	if (!movie) return false;
+	struct parts *parts = parts_try_get(parts_no);
+	parts_sprite_reset(&parts->sprites[state-1], PARTS_SPRITE_NONE);
+	parts_dirty(parts);
+	return true;
+}
+
+static bool PartsEngine_PlayPartsMovie(int parts_no, int msec, int state)
+{
+	struct parts_movie *movie = try_get_parts_movie(parts_no, state);
+	if (!movie || !movie->mc) return false;
+	struct sact_sprite *sprite = sact_try_get_sprite(movie->sprite_no);
+	if (!sprite || !movie_play_at(movie->mc, msec) || !movie_draw(movie->mc, sprite)) return false;
+	parts_dirty(parts_try_get(parts_no));
+	return true;
+}
+
+static bool PartsEngine_PlayPartsMovie_v6(int parts_no, int state)
+{
+	return PartsEngine_PlayPartsMovie(parts_no, 0, state);
+}
+
+static void PartsEngine_SetMovieTime(int parts_no, int msec, int state)
+{
+	struct parts_movie *movie = try_get_parts_movie(parts_no, state);
+	if (!movie || !movie->mc) return;
+	struct sact_sprite *sprite = sact_try_get_sprite(movie->sprite_no);
+	if (!sprite || !movie_set_time(movie->mc, msec) || !movie_draw(movie->mc, sprite)) {
+		WARNING("PartsEngine.SetMovieTime failed for parts %d", parts_no);
+		return;
+	}
+	parts_dirty(parts_try_get(parts_no));
+}
+
+static bool PartsEngine_IsEndPartsMovie(int parts_no, int state)
+{
+	struct parts_movie *movie = try_get_parts_movie(parts_no, state);
+	return !movie || !movie->mc || movie_is_end(movie->mc);
+}
+
+static int PartsEngine_GetPartsMovieEndTime(int parts_no, int state)
+{
+	struct parts_movie *movie = try_get_parts_movie(parts_no, state);
+	return movie && movie->mc ? movie_get_end_time(movie->mc) : 0;
+}
+
+static int PartsEngine_GetPartsMovieCurrentTime(int parts_no, int state)
+{
+	struct parts_movie *movie = try_get_parts_movie(parts_no, state);
+	return movie && movie->mc ? movie_get_position(movie->mc) : 0;
+}
+
 HLL_LIBRARY(PartsEngine,
+	    HLL_EXPORT(AddChild, PartsEngine_AddChild),
+	    HLL_EXPORT(Parts_GetTextLineSpace, PE_GetTextLineSpace),
+	    HLL_EXPORT(GetTextLineSpace, PE_GetTextLineSpace),
 	    HLL_EXPORT(_PreLink, PartsEngine_PreLink),
 	    // for versions without PartsEngine.Init
 	    HLL_EXPORT(_ModuleInit, PartsEngine_ModuleInit),
 	    HLL_EXPORT(_ModuleFini, PartsEngine_ModuleFini),
+	    HLL_EXPORT(CreatePartsMovie, PartsEngine_CreatePartsMovie),
+	    HLL_EXPORT(ReleasePartsMovie, PartsEngine_ReleasePartsMovie),
+	    HLL_EXPORT(PlayPartsMovie, PartsEngine_PlayPartsMovie),
+	    HLL_EXPORT(SetMovieTime, PartsEngine_SetMovieTime),
+	    HLL_EXPORT(IsEndPartsMovie, PartsEngine_IsEndPartsMovie),
+	    HLL_EXPORT(GetPartsMovieEndTime, PartsEngine_GetPartsMovieEndTime),
+	    HLL_EXPORT(GetPartsMovieCurrentTime, PartsEngine_GetPartsMovieCurrentTime),
 	    // Oyako Rankan
 	    HLL_EXPORT(Init, PE_Init),
 	    HLL_EXPORT(Update, PartsEngine_Update),
@@ -799,7 +903,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(AddFillAlphaColorToPartsConstructionProcess, PE_AddFillAlphaColorToPartsConstructionProcess),
 	    HLL_EXPORT(AddFillAMapToPartsConstructionProcess, PE_AddFillAMapToPartsConstructionProcess),
 	    HLL_EXPORT(AddFillWithAlphaToPartsConstructionProcess, PE_AddFillWithAlphaToPartsConstructionProcess),
-	    HLL_TODO_EXPORT(AddFillGradationHorizonToPartsConstructionProcess, PartsEngine_AddFillGradationHorizonToPartsConstructionProcess),
+	    HLL_EXPORT(AddFillGradationHorizonToPartsConstructionProcess, PE_AddFillGradationHorizonToPartsConstructionProcess),
 	    HLL_EXPORT(AddDrawRectToPartsConstructionProcess, PE_AddDrawRectToPartsConstructionProcess),
 	    HLL_EXPORT(AddDrawCutCGToPartsConstructionProcess, PartsEngine_AddDrawCutCGToPartsConstructionProcess_old),
 	    HLL_EXPORT(AddCopyCutCGToPartsConstructionProcess, PartsEngine_AddCopyCutCGToPartsConstructionProcess_old),
@@ -881,6 +985,8 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(SetEnableInputProcess, PE_SetEnableInputProcess),
 	    HLL_EXPORT(IsEnableInputProcess, PE_IsEnableInputProcess),
 	    HLL_EXPORT(SetEventID, PE_SetEventID),
+	    HLL_EXPORT(SetWantSaveBackScene, PE_SetWantSaveBackScene),
+	    HLL_EXPORT(IsWantSaveBackScene, PE_IsWantSaveBackScene),
 	    HLL_EXPORT(GetMessageUniqueID, PE_GetMessageUniqueID),
 	    HLL_EXPORT(GetClickPartsNumber, PE_GetClickPartsNumber),
 	    HLL_TODO_EXPORT(GetFocusPartsNumber, PartsEngine_GetFocusPartsNumber),
@@ -932,6 +1038,10 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(GetChild, PE_GetChild),
 	    HLL_EXPORT(SetPanelSize, PE_SetPanelSize),
 	    HLL_EXPORT(SetPanelColor, PE_SetPanelColor),
+	    HLL_EXPORT(SetPanelAlphaGradationTop, PE_SetPanelAlphaGradationTop),
+	    HLL_EXPORT(SetPanelAlphaGradationBottom, PE_SetPanelAlphaGradationBottom),
+	    HLL_EXPORT(SetPanelAlphaGradationLeft, PE_SetPanelAlphaGradationLeft),
+	    HLL_EXPORT(SetPanelAlphaGradationRight, PE_SetPanelAlphaGradationRight),
 	    HLL_EXPORT(UpdateComponent, PartsEngine_Update),
 	    HLL_EXPORT(Parts_SetThumbnailReductionSize, PE_SetThumbnailReductionSize),
 	    HLL_EXPORT(Parts_SetThumbnailMode, PE_SetThumbnailMode),
@@ -1008,6 +1118,10 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(SetComponentMagY, PE_SetPartsMagY),
 	    HLL_EXPORT(GetComponentMagX, PartsEngine_GetComponentMagX),
 	    HLL_EXPORT(GetComponentMagY, PartsEngine_GetComponentMagY),
+	    HLL_EXPORT(SetComponentReverseTB, PE_SetComponentReverseTB),
+	    HLL_EXPORT(GetComponentReverseTB, PE_IsComponentReverseTB),
+	    HLL_EXPORT(SetComponentReverseLR, PE_SetComponentReverseLR),
+	    HLL_EXPORT(GetComponentReverseLR, PE_IsComponentReverseLR),
 	    HLL_EXPORT(SetComponentRotateX, PE_SetPartsRotateX),
 	    HLL_EXPORT(SetComponentRotateY, PE_SetPartsRotateY),
 	    HLL_EXPORT(SetComponentRotateZ, PE_SetPartsRotateZ),
@@ -1206,11 +1320,13 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(Parts_BuildPartsConstructionProcessThread, PE_BuildPartsConstructionProcess),
 	    HLL_EXPORT(Parts_IsThreadLoading, PartsEngine_IsThreadLoading),
 	    HLL_EXPORT(Parts_GetPartsCGName, PartsEngine_Parts_GetPartsCGName),
+	    HLL_EXPORT(Parts_GetPartsCGDeform, PE_GetPartsCGDeform),
 	    HLL_EXPORT(Parts_SetPartsCGSurfaceArea, PE_SetPartsCGSurfaceArea),
 	    HLL_EXPORT(Parts_SetLoopCG, PE_SetLoopCG),
 	    HLL_EXPORT(Parts_SetLoopCGSurfaceArea, PE_SetLoopCGSurfaceArea),
 	    HLL_EXPORT(Parts_SetText, PE_SetText),
 	    HLL_EXPORT(GetTextPartsText, PE_GetText),
+	    HLL_EXPORT(GetPartsTextFontProperty, PE_GetPartsTextFontProperty),
 	    HLL_EXPORT(Parts_AddPartsText, PE_AddPartsText),
 	    HLL_TODO_EXPORT(Parts_DeletePartsTopTextLine, PartsEngine_Parts_DeletePartsTopTextLine),
 	    HLL_EXPORT(Parts_SetPartsTextSurfaceArea, PE_SetPartsTextSurfaceArea),
@@ -1227,9 +1343,14 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(Parts_SetPartsFontEdgeColor, PE_SetPartsFontEdgeColor),
 	    HLL_EXPORT(Parts_SetPartsFontEdgeWeight, PE_SetPartsFontEdgeWeight),
 	    HLL_EXPORT(Parts_SetTextCharSpace, PE_SetTextCharSpace),
+	    HLL_EXPORT(Parts_GetTextCharSpace, PE_GetTextCharSpace),
 	    HLL_EXPORT(Parts_SetTextLineSpace, PE_SetTextLineSpace),
 	    HLL_EXPORT(Parts_SetHGaugeCG, PE_SetHGaugeCG),
 	    HLL_EXPORT(Parts_SetHGaugeRate, PE_SetHGaugeRate),
+	    HLL_EXPORT(Parts_GetHGaugeNumerator, PE_GetHGaugeNumerator),
+	    HLL_EXPORT(Parts_GetHGaugeDenominator, PE_GetHGaugeDenominator),
+	    HLL_EXPORT(Parts_SetHGaugeReverse, PE_SetHGaugeReverse),
+	    HLL_EXPORT(Parts_IsHGaugeReverse, PE_IsHGaugeReverse),
 	    HLL_EXPORT(Parts_SetVGaugeCG, PE_SetVGaugeCG),
 	    HLL_EXPORT(Parts_SetVGaugeRate, PE_SetVGaugeRate),
 	    HLL_EXPORT(Parts_SetHGaugeSurfaceArea, PE_SetHGaugeSurfaceArea),
@@ -1270,7 +1391,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(Parts_AddFillAlphaColorToPartsConstructionProcess, PE_AddFillAlphaColorToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddFillAMapToPartsConstructionProcess, PE_AddFillAMapToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddFillWithAlphaToPartsConstructionProcess, PE_AddFillWithAlphaToPartsConstructionProcess),
-	    HLL_TODO_EXPORT(Parts_AddFillGradationHorizonToPartsConstructionProcess, PartsEngine_Parts_AddFillGradationHorizonToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddFillGradationHorizonToPartsConstructionProcess, PE_AddFillGradationHorizonToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddDrawRectToPartsConstructionProcess, PE_AddDrawRectToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddDrawCutCGToPartsConstructionProcess, PE_AddDrawCutCGToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddCopyCutCGToPartsConstructionProcess, PE_AddCopyCutCGToPartsConstructionProcess),
@@ -1290,6 +1411,10 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(Parts_SetClickable, PE_SetClickable),
 	    HLL_TODO_EXPORT(Parts_SetResetTimerByChangeInputStatus, PartsEngine_Parts_SetResetTimerByChangeInputStatus),
 	    HLL_EXPORT(Parts_SetDrag, PE_SetDrag),
+	    HLL_EXPORT(Parts_SetWheelable, PE_SetWheelable),
+	    HLL_EXPORT(Parts_SetSwipeType, PE_SetSwipeType),
+	    HLL_EXPORT(Parts_GetSwipeType, PE_GetSwipeType),
+	    HLL_EXPORT(Parts_StopSwipe, PE_StopSwipe),
 	    HLL_EXPORT(Parts_SetParentPartsNumber, PE_SetParentPartsNumber),
 	    HLL_EXPORT(Parts_SetInputState, PE_SetInputState),
 	    HLL_EXPORT(Parts_SetOnCursorShowLinkPartsNumber, PE_SetOnCursorShowLinkPartsNumber),
@@ -1372,13 +1497,13 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_TODO_EXPORT(Parts_GetRubyCharSpace, PartsEngine_Parts_GetRubyCharSpace),
 	    HLL_TODO_EXPORT(Parts_JumpFlatLabel, PartsEngine_Parts_JumpFlatLabel),
 	    HLL_TODO_EXPORT(Parts_PlaySound, PartsEngine_Parts_PlaySound),
-	    HLL_TODO_EXPORT(ClearBackScene, PartsEngine_ClearBackScene),
-	    HLL_TODO_EXPORT(SetFontColorForBackScene, PartsEngine_SetFontColorForBackScene),
-	    HLL_TODO_EXPORT(SetMulColorForBackScene, PartsEngine_SetMulColorForBackScene),
-	    HLL_TODO_EXPORT(SetAlphaForBackScene, PartsEngine_SetAlphaForBackScene),
-	    HLL_TODO_EXPORT(SetShowForBackScene, PartsEngine_SetShowForBackScene),
-	    HLL_TODO_EXPORT(SaveBackScene, PartsEngine_SaveBackScene),
-	    HLL_TODO_EXPORT(LoadBackScene, PartsEngine_LoadBackScene)
+	    HLL_EXPORT(ClearBackScene, PE_ClearBackScene),
+	    HLL_EXPORT(SetFontColorForBackScene, PE_SetFontColorForBackScene),
+	    HLL_EXPORT(SetMulColorForBackScene, PE_SetMulColorForBackScene),
+	    HLL_EXPORT(SetAlphaForBackScene, PE_SetAlphaForBackScene),
+	    HLL_EXPORT(SetShowForBackScene, PE_SetShowForBackScene),
+	    HLL_EXPORT(SaveBackScene, PE_SaveBackScene),
+	    HLL_EXPORT(LoadBackScene, PE_LoadBackScene)
 	    );
 
 static struct ain_hll_function *get_fun(int libno, const char *name)
@@ -1392,6 +1517,9 @@ static void PartsEngine_PreLink(void)
 	struct ain_hll_function *fun;
 	int libno = ain_get_library(ain, "PartsEngine");
 	assert(libno >= 0);
+	fun = get_fun(libno, "PlayPartsMovie");
+	if (fun && fun->nr_arguments == 2)
+		static_library_replace(&lib_PartsEngine, "PlayPartsMovie", PartsEngine_PlayPartsMovie_v6);
 
 	fun = get_fun(libno, "SetNumeralFont");
 	if (fun && fun->nr_arguments == 12 && fun->return_type.data == AIN_VOID &&

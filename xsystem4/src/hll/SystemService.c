@@ -46,6 +46,10 @@
 #include "xsystem4.h"
 #include "hll.h"
 #include "system4/file.h"
+#include "system4/hashtable.h"
+#include "vm/heap.h"
+#include "vm/page.h"
+#include "iarray.h"
 
 // The game uses these variables to pass a load request across system.Reset.
 // Keep the strings outside the VM heap and across module reinitialization.
@@ -236,10 +240,17 @@ enum window_settings_id {
 	WINDOW_SETTINGS_CLOSE_GAME_CONFIRM = 6,
 };
 
+// System 4.3: idle, keyboard/joypad input, and advancing a message.
+#define NR_MOUSE_CURSOR_CONFIG 3
+static int mouse_cursor_config[NR_MOUSE_CURSOR_CONFIG] = {0};
+
 static void save_window_settings(void)
 {
 	cJSON *root = cJSON_CreateObject();
 	cJSON_AddBoolToObject(root, "wait_vsync", window_settings.wait_vsync);
+	cJSON *cursor = cJSON_AddArrayToObject(root, "cursor_policies");
+	for (int i = 0; i < NR_MOUSE_CURSOR_CONFIG; i++)
+		cJSON_AddItemToArray(cursor, cJSON_CreateBool(mouse_cursor_config[i] != 0));
 	save_json("WindowSetting.json", root);
 	cJSON_Delete(root);
 }
@@ -253,6 +264,17 @@ static void load_window_settings(void)
 	if ((v = cJSON_GetObjectItem(root, "wait_vsync"))) {
 		window_settings.wait_vsync = cJSON_IsTrue(v);
 		gfx_set_wait_vsync(window_settings.wait_vsync);
+	}
+	cJSON *cursor = cJSON_GetObjectItemCaseSensitive(root, "cursor_policies");
+	if (cursor) {
+		bool valid = cJSON_IsArray(cursor) && cJSON_GetArraySize(cursor) == NR_MOUSE_CURSOR_CONFIG;
+		for (int i = 0; valid && i < NR_MOUSE_CURSOR_CONFIG; i++)
+			valid = cJSON_IsBool(cJSON_GetArrayItem(cursor, i));
+		if (valid) for (int i = 0; i < NR_MOUSE_CURSOR_CONFIG; i++) {
+			mouse_cursor_config[i] = cJSON_IsTrue(cJSON_GetArrayItem(cursor, i));
+			mouse_set_cursor_config(i, mouse_cursor_config[i] != 0);
+		}
+		else WARNING("Invalid cursor policies in WindowSetting.json");
 	}
 	cJSON_Delete(root);
 }
@@ -321,9 +343,6 @@ static bool SystemService_GetWindowSetting(int type, int *value)
 	return true;
 }
 
-// XXX: Values for 'type' above 1 are invalid in Haru Urare, may be different in other games
-#define NR_MOUSE_CURSOR_CONFIG 1
-static int mouse_cursor_config[NR_MOUSE_CURSOR_CONFIG] = {0};
 
 static bool SystemService_SetMouseCursorConfig(int type, int value)
 {
@@ -332,6 +351,8 @@ static bool SystemService_SetMouseCursorConfig(int type, int value)
 		return false;
 	}
 	mouse_cursor_config[type] = value;
+	mouse_set_cursor_config(type, value != 0);
+	save_window_settings();
 	return true;
 }
 
@@ -344,6 +365,187 @@ static bool SystemService_GetMouseCursorConfig(int type, int *value)
 	// XXX: the value returned here is always 1 or 0
 	*value = !!mouse_cursor_config[type];
 	return true;
+}
+
+#define SYSTEM_SNAPSHOT_MAGIC 0x31565353 /* SSV1 */
+#define SYSTEM_SNAPSHOT_VERSION 1
+#define SYSTEM_SNAPSHOT_SETTINGS 7
+
+static bool system_snapshot_transport_key(const struct string *key)
+{
+	// ResetLoadManager consumes these before loading a save. Restoring an old
+	// request would make the next reset reopen the previous save again.
+	return !strcmp(key->text, "ResetLoadTargetIndex") || !strcmp(key->text, "ResetLoadType");
+}
+
+static bool system_snapshot_page(const struct page *page)
+{
+	return page && page->type == ARRAY_PAGE && page->a_type == AIN_ARRAY_INT &&
+		page->array.rank == 1 && page->array.elem_slots <= 1;
+}
+
+static void system_snapshot_free_variables(struct game_variable *variables, int count)
+{
+	for (int i = 0; i < count; i++) {
+		if (variables[i].key)
+			free_string(variables[i].key);
+		if (variables[i].value)
+			free_string(variables[i].value);
+	}
+	free(variables);
+}
+
+static void system_snapshot_write_string(struct iarray_writer *out, const struct string *s)
+{
+	iarray_write(out, s->size);
+	for (int i = 0; i < s->size; i++)
+		iarray_write(out, (unsigned char)s->text[i]);
+}
+
+static struct string *system_snapshot_read_string(struct iarray_reader *in)
+{
+	if (in->pos == in->size)
+		return NULL;
+	int len = iarray_read(in);
+	if (len < 0 || (unsigned)len > in->size - in->pos)
+		return NULL;
+	struct string *s = string_alloc(len);
+	for (int i = 0; i < len; i++) {
+		int byte = iarray_read(in);
+		if (byte < 0 || byte > 255) {
+			free_string(s);
+			return NULL;
+		}
+		s->text[i] = byte;
+	}
+	return s;
+}
+
+static bool SystemService_Save(struct page **buffer)
+{
+	if (!buffer || (*buffer && !system_snapshot_page(*buffer)))
+		return false;
+	int settings[SYSTEM_SNAPSHOT_SETTINGS] = {
+		window_settings.aspect_ratio, window_settings.scaling_type, window_settings.wait_vsync,
+		window_settings.record_pos_size, window_settings.minimize_by_full_screen_inactive,
+		window_settings.back_to_title_confirm, window_settings.close_game_confirm
+	};
+	for (int i = 0; i < SYSTEM_SNAPSHOT_SETTINGS; i++)
+		if (settings[i] < 0 || settings[i] > 1)
+			return false;
+	int count = 0;
+	size_t words = 7 + SYSTEM_SNAPSHOT_SETTINGS + NR_MOUSE_CURSOR_CONFIG;
+	for (int i = 0; i < nr_game_variables; i++) {
+		if (system_snapshot_transport_key(game_variables[i].key))
+			continue;
+		size_t size = (size_t)game_variables[i].key->size + game_variables[i].value->size + 2;
+		if (size > INT_MAX || words > INT_MAX - size)
+			return false;
+		words += size;
+		count++;
+	}
+	struct iarray_writer out;
+	iarray_init_writer(&out, NULL);
+	iarray_write(&out, SYSTEM_SNAPSHOT_MAGIC);
+	iarray_write(&out, SYSTEM_SNAPSHOT_VERSION);
+	iarray_write(&out, AIN_STRING);
+	iarray_write(&out, AIN_STRING);
+	iarray_write(&out, SYSTEM_SNAPSHOT_SETTINGS);
+	for (int i = 0; i < SYSTEM_SNAPSHOT_SETTINGS; i++)
+		iarray_write(&out, settings[i]);
+	iarray_write(&out, NR_MOUSE_CURSOR_CONFIG);
+	for (int i = 0; i < NR_MOUSE_CURSOR_CONFIG; i++)
+		iarray_write(&out, mouse_cursor_config[i]);
+	iarray_write(&out, count);
+	for (int i = 0; i < nr_game_variables; i++) {
+		if (system_snapshot_transport_key(game_variables[i].key))
+			continue;
+		system_snapshot_write_string(&out, game_variables[i].key);
+		system_snapshot_write_string(&out, game_variables[i].value);
+	}
+	struct page *saved = iarray_to_page(&out);
+	iarray_free_writer(&out);
+	if (*buffer) {
+		delete_page_vars(*buffer);
+		free_page(*buffer);
+	}
+	*buffer = saved;
+	return true;
+}
+
+static bool SystemService_Load(struct page **buffer)
+{
+	if (!buffer || !system_snapshot_page(*buffer))
+		return false;
+	struct iarray_reader in;
+	iarray_init_reader(&in, *buffer, NULL);
+	if (in.size < 7 + SYSTEM_SNAPSHOT_SETTINGS + 1 ||
+		iarray_read(&in) != SYSTEM_SNAPSHOT_MAGIC ||
+		iarray_read(&in) != SYSTEM_SNAPSHOT_VERSION || iarray_read(&in) != AIN_STRING ||
+		iarray_read(&in) != AIN_STRING || iarray_read(&in) != SYSTEM_SNAPSHOT_SETTINGS)
+		return false;
+	int settings[SYSTEM_SNAPSHOT_SETTINGS];
+	for (int i = 0; i < SYSTEM_SNAPSHOT_SETTINGS; i++) {
+		settings[i] = iarray_read(&in);
+		if (settings[i] < 0 || settings[i] > 1)
+			return false;
+	}
+	int nr_cursor = iarray_read(&in);
+	// Existing SSV1 snapshots contain only the idle policy. New policies
+	// default to disabled when loading those snapshots.
+	if ((nr_cursor != 1 && nr_cursor != NR_MOUSE_CURSOR_CONFIG)
+			|| in.size - in.pos < (unsigned)nr_cursor + 1)
+		return false;
+	int cursor[NR_MOUSE_CURSOR_CONFIG] = {0};
+	for (int i = 0; i < nr_cursor; i++)
+		cursor[i] = iarray_read(&in);
+	int count = iarray_read(&in);
+	if (count < 0 || (unsigned)count > (in.size - in.pos) / 2)
+		return false;
+	int transport_count = 0;
+	for (int i = 0; i < nr_game_variables; i++)
+		transport_count += system_snapshot_transport_key(game_variables[i].key);
+	struct game_variable *next = xcalloc(count + transport_count, sizeof(*next));
+	struct hash_table *keys = ht_create(64);
+	for (int i = 0; i < count; i++) {
+		next[i].key = system_snapshot_read_string(&in);
+		if (!next[i].key || system_snapshot_transport_key(next[i].key))
+			goto invalid;
+		void *duplicate;
+		if (_ht_get(keys, next[i].key->text, &duplicate))
+			goto invalid;
+		ht_put(keys, next[i].key->text, (void *)1);
+		next[i].value = system_snapshot_read_string(&in);
+		if (!next[i].value)
+			goto invalid;
+	}
+	if (in.error || !iarray_end(&in))
+		goto invalid;
+	int total = count;
+	for (int i = 0; i < nr_game_variables; i++) {
+		if (system_snapshot_transport_key(game_variables[i].key)) {
+			next[total].key = string_ref(game_variables[i].key);
+			next[total++].value = string_ref(game_variables[i].value);
+		}
+	}
+	ht_free(keys);
+	struct game_variable *old = game_variables;
+	int old_count = nr_game_variables;
+	game_variables = next;
+	nr_game_variables = total;
+	window_settings = (struct window_settings) {
+		settings[0], settings[1], settings[2], settings[3], settings[4], settings[5], settings[6]
+	};
+	memcpy(mouse_cursor_config, cursor, sizeof(cursor));
+	for (int i = 0; i < NR_MOUSE_CURSOR_CONFIG; i++)
+		mouse_set_cursor_config(i, cursor[i] != 0);
+	gfx_set_wait_vsync(window_settings.wait_vsync);
+	system_snapshot_free_variables(old, old_count);
+	return true;
+invalid:
+	ht_free(keys);
+	system_snapshot_free_variables(next, count);
+	return false;
 }
 
 //bool SystemService_RunProgram(struct string *program_file_name, struct string *parameter);
@@ -619,6 +821,8 @@ static void SystemService_ModuleInit(void)
 
 HLL_LIBRARY(SystemService,
 	    HLL_EXPORT(_PreLink, SystemService_PreLink),
+	    HLL_EXPORT(Save, SystemService_Save),
+	    HLL_EXPORT(Load, SystemService_Load),
 	    HLL_EXPORT(GameVariable_IsExist, SystemService_GameVariable_IsExist),
 	    HLL_EXPORT(GameVariable_Set, SystemService_GameVariable_Set),
 	    HLL_EXPORT(GameVariable_Get, SystemService_GameVariable_Get),
@@ -646,7 +850,7 @@ HLL_LIBRARY(SystemService,
 	    HLL_EXPORT(GetViewHeight, SystemService_GetViewHeight),
 	    HLL_EXPORT(MoveMouseCursorPosImmediately, SystemService_MoveMouseCursorPosImmediately),
 	    HLL_EXPORT(SetHideMouseCursorByGame, SystemService_SetHideMouseCursorByGame),
-	    HLL_TODO_EXPORT(GetHideMouseCursorByGame, SystemService_GetHideMouseCursorByGame),
+	    HLL_EXPORT(GetHideMouseCursorByGame, mouse_is_hidden_by_game),
 	    HLL_EXPORT(SetUsePower2Texture, SystemService_SetUsePower2Texture),
 	    HLL_TODO_EXPORT(GetUsePower2Texture, SystemService_GetUsePower2Texture),
 	    HLL_EXPORT(SetAntiAliasingMode, SystemService_SetAntiAliasingMode),

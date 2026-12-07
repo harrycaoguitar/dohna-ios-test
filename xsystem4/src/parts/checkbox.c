@@ -16,10 +16,13 @@
 
 #include "system4.h"
 #include "system4/string.h"
+#include "system4/utfsjis.h"
+#include "system4/ain.h"
 
 #include "input.h"
 #include "parts.h"
 #include "parts_internal.h"
+#include "vm.h"
 
 struct parts_checkbox *parts_get_checkbox(struct parts *parts)
 {
@@ -78,7 +81,12 @@ static void checkbox_draw_label(struct parts *parts)
 		}
 		// Blended text preserves destination alpha; the label area starts
 		// transparent, so copy the glyph coverage as well as its color.
-		parts_button_style_draw_text(&t, &cb->style, bw, (h - th) / 2, line_h, false);
+		int y = (h - th) / 2;
+		Rectangle ink;
+		if (use_gbk && AIN_VERSION_GTE(ain, 14, 0)
+				&& gfx_text_ink_bounds(&cb->style.font, cb->style.text->text, line_h, cb->style.line_space, &ink))
+			y = lroundf((h - ink.h) / 2.0f - ink.y);
+		parts_button_style_draw_text(&t, &cb->style, bw, y, line_h, false);
 		c->texture = t;
 		parts_set_dims(parts, c, w, h);
 	}
@@ -96,7 +104,13 @@ void parts_checkbox_rebuild(struct parts *parts)
 	const char *infix = cb->checked ? checked_infix : "";
 	for (int i = 0; i < PARTS_NR_STATES; i++) {
 		struct parts_common *c = &parts->sprites[i].common;
-		switch (parts_button_style_load(parts, i, &cb->style, infix, i)) {
+		enum parts_button_resource resource = parts_button_style_load(parts, i, &cb->style, infix, i);
+		if (resource == PARTS_BUTTON_GENERATED && use_gbk && cb->checked) {
+			// Chinese resource names translate the checked infix as well as
+			// the normal/disabled suffixes. Use the shipped checked artwork.
+			resource = parts_button_style_load(parts, i, &cb->style, "\xa3\xaf\xbc\xec\xb2\xe9", i);
+		}
+		switch (resource) {
 		case PARTS_BUTTON_FLAT:
 			break;
 		case PARTS_BUTTON_CG:

@@ -18,12 +18,15 @@
 
 #include "system4.h"
 #include "system4/cg.h"
+#include "system4/ain.h"
 #include "system4/string.h"
+#include "system4/utfsjis.h"
 
 #include "asset_manager.h"
 #include "parts.h"
 #include "parts_internal.h"
 #include "xsystem4.h"
+#include "vm.h"
 
 #define LABEL_MARGIN 3
 
@@ -195,10 +198,33 @@ void parts_button_style_draw_label(Texture *t, struct parts_button_style *s, boo
 	if (parts_align_valid(s->text_align)) {
 		x = LABEL_MARGIN + parts_align_x(s->text_align, t->w - w - LABEL_MARGIN * 2);
 		y = LABEL_MARGIN + parts_align_y(s->text_align, t->h - h - LABEL_MARGIN * 2);
+		if (use_gbk && AIN_VERSION_GTE(ain, 14, 0)) {
+			Rectangle ink;
+			if (gfx_text_ink_bounds(&s->font, s->text->text, line_h, s->line_space, &ink)) {
+				// Center visible strokes, not the font cell's unused descent.
+				if ((s->text_align - 1) % 3 == 1) x = lroundf((t->w - ink.w) / 2.0f - ink.x);
+				if ((s->text_align - 1) / 3 == 1) y = lroundf((t->h - ink.h) / 2.0f - ink.y);
+			}
+		}
 	}
 	if (pressed) {
 		x++;
 		y++;
+	}
+	if (use_gbk && AIN_VERSION_GTE(ain, 14, 0) && parts_align_valid(s->text_align)
+			&& (s->text_align - 1) % 3 == 1 && strchr(s->text->text, '\n')) {
+		char *text = xstrdup(s->text->text);
+		for (char *line = text; line; y += line_h + s->line_space) {
+			char *end = strchr(line, '\n'); if (end) *end = 0;
+			Rectangle ink;
+			int line_x = x;
+			if (gfx_text_ink_bounds(&s->font, line, line_h, 0, &ink))
+				line_x = lroundf((t->w - ink.w) / 2.0f - ink.x) + pressed;
+			gfx_render_text(t, line_x, y, line, &s->font, true);
+			line = end ? end + 1 : NULL;
+		}
+		free(text);
+		return;
 	}
 	parts_button_style_draw_text(t, s, x, y, line_h, true);
 }

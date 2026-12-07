@@ -18,6 +18,20 @@ static inline SDL_Rect gfx_fit_viewport(int logical_w, int logical_h, int dw, in
 	return (SDL_Rect){(dw - w) / 2, (dh - h) / 2, w, h};
 }
 
+// Safe bounds use the same drawable-pixel coordinates as presentation and input.
+static inline SDL_Rect gfx_fit_viewport_in_rect(int logical_w, int logical_h, SDL_Rect bounds)
+{
+	SDL_Rect vp = gfx_fit_viewport(logical_w, logical_h, bounds.w, bounds.h);
+	if (vp.w <= 0 || vp.h <= 0)
+		return (SDL_Rect){0};
+	vp.x += bounds.x;
+	vp.y += bounds.y;
+	return vp;
+}
+
+struct SDL_Window;
+SDL_Rect gfx_ios_safe_area(struct SDL_Window *window, int drawable_w, int drawable_h);
+
 // Convert directly from window points to the logical surface; rounding the
 // drawable's edges to window points first shifts hitboxes on Retina displays.
 static inline bool gfx_window_to_logical(SDL_Rect vp, int dw, int dh, int ww, int wh,

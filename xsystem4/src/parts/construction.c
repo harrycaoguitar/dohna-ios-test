@@ -15,6 +15,7 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 #include "system4.h"
 #include "system4/cg.h"
 #include "system4/string.h"
@@ -40,6 +41,15 @@ void parts_cp_op_free(struct parts_cp_op *op)
 	case PARTS_CP_FILL_WITH_ALPHA:
 	case PARTS_CP_DRAW_RECT:
 	case PARTS_CP_GRAY_FILTER:
+	case PARTS_CP_BLUR_FILTER:
+	case PARTS_CP_MUL_AMAP_GRADATION:
+	case PARTS_CP_RGB_GRADATION:
+	case PARTS_CP_CIRCLE_AMAP:
+	case PARTS_CP_CIRCLE_ALPHA_BLEND:
+	case PARTS_CP_CIRCLE_IN_RECT:
+		break;
+	case PARTS_CP_POLYGON_ALPHA_BLEND:
+		free(op->polygon.points);
 		break;
 	case PARTS_CP_CG:
 		free_string(op->cg.name);
@@ -50,6 +60,8 @@ void parts_cp_op_free(struct parts_cp_op *op)
 		break;
 	case PARTS_CP_DRAW_TEXT:
 	case PARTS_CP_COPY_TEXT:
+	case PARTS_CP_ONLY_ALPHA_TEXT:
+	case PARTS_CP_ALPHA_BLEND_TEXT:
 		free_string(op->text.text);
 		break;
 	}
@@ -178,8 +190,27 @@ bool PE_AddFillWithAlphaToPartsConstructionProcess(int parts_no, int x, int y, i
 	return true;
 }
 
+static bool add_rgb_gradation(int parts_no, int x, int y, int w, int h,
+		int top_r, int top_g, int top_b, int bot_r, int bot_g, int bot_b, bool full_size, int state)
+{
+	if (!parts_state_valid(state - 1))
+		return false;
+	struct parts_cp_op *op = xcalloc(1, sizeof(*op));
+	op->type = PARTS_CP_RGB_GRADATION;
+	op->rgb_gradation = (struct parts_cp_rgb_gradation){
+		.x = x, .y = y, .w = w, .h = h,
+		.top_r = top_r, .top_g = top_g, .top_b = top_b,
+		.bottom_r = bot_r, .bottom_g = bot_g, .bottom_b = bot_b, .full_size = full_size
+	};
+	parts_add_cp_op(get_cproc(parts_no, state - 1), op);
+	return true;
+}
+
 bool PE_AddFillGradationHorizonToPartsConstructionProcess(int parts_no, int x, int y, int w, int h,
-		int top_r, int top_g, int top_b, int bot_r, int bot_g, int bot_b, int state);
+		int top_r, int top_g, int top_b, int bot_r, int bot_g, int bot_b, int state)
+{
+	return add_rgb_gradation(parts_no, x, y, w, h, top_r, top_g, top_b, bot_r, bot_g, bot_b, false, state);
+}
 
 bool PE_AddDrawRectToPartsConstructionProcess(int parts_no, int x, int y, int w, int h,
 		int r, int g, int b, int state)
@@ -346,22 +377,46 @@ void PE_add_construct_process(int parts_no, int state, const struct parts_cp_com
 		break;
 	case PARTS_CP_CMD_FILL:
 		PE_AddFillToPartsConstructionProcess(parts_no,
-				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b, state);
+				cmd->full_size ? 0 : cmd->dx, cmd->full_size ? 0 : cmd->dy,
+				cmd->full_size ? -1 : cmd->dw, cmd->full_size ? -1 : cmd->dh,
+				cmd->r, cmd->g, cmd->b, state);
 		break;
 	case PARTS_CP_CMD_FILL_ALPHA_COLOR:
 		PE_AddFillAlphaColorToPartsConstructionProcess(parts_no,
-				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b, cmd->a, state);
+				cmd->full_size ? 0 : cmd->dx, cmd->full_size ? 0 : cmd->dy,
+				cmd->full_size ? -1 : cmd->dw, cmd->full_size ? -1 : cmd->dh,
+				cmd->r, cmd->g, cmd->b, cmd->a, state);
 		break;
 	case PARTS_CP_CMD_FILL_AMAP:
 		PE_AddFillAMapToPartsConstructionProcess(parts_no,
-				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->a, state);
+				cmd->full_size ? 0 : cmd->dx, cmd->full_size ? 0 : cmd->dy,
+				cmd->full_size ? -1 : cmd->dw, cmd->full_size ? -1 : cmd->dh, cmd->a, state);
 		break;
 	case PARTS_CP_CMD_FILL_WITH_ALPHA:
+	case PARTS_CP_CMD_FILL_RECT_WITH_ALPHA:
+		if (cmd->type == PARTS_CP_CMD_FILL_RECT_WITH_ALPHA && (cmd->round_corner || cmd->angle)) {
+			WARNING("FillRectWithAlpha: unsupported RoundCorner/Angle (%d/%d)", cmd->round_corner, cmd->angle);
+			break;
+		}
 		PE_AddFillWithAlphaToPartsConstructionProcess(parts_no,
 				cmd->full_size ? 0 : cmd->dx, cmd->full_size ? 0 : cmd->dy,
 				cmd->full_size ? -1 : cmd->dw, cmd->full_size ? -1 : cmd->dh,
 				cmd->r, cmd->g, cmd->b, cmd->a, state);
 		break;
+	case PARTS_CP_CMD_HBLUR_FILTER:
+	case PARTS_CP_CMD_VBLUR_FILTER: {
+		if (!parts_state_valid(state - 1))
+			break;
+		struct parts_cp_op *op = xcalloc(1, sizeof(*op));
+		op->type = PARTS_CP_BLUR_FILTER;
+		op->blur = (struct parts_cp_blur){
+			.x = cmd->dx, .y = cmd->dy, .w = cmd->dw, .h = cmd->dh,
+			.radius = cmd->blur, .horizontal = cmd->type == PARTS_CP_CMD_HBLUR_FILTER,
+			.full_size = cmd->full_size
+		};
+		parts_add_cp_op(get_cproc(parts_no, state - 1), op);
+		break;
+	}
 	case PARTS_CP_CMD_DRAW_TEXT:
 		PE_AddDrawTextToPartsConstructionProcess(parts_no,
 				cmd->dx, cmd->dy, cmd->text, cmd->font_type, cmd->font_size,
@@ -376,9 +431,92 @@ void PE_add_construct_process(int parts_no, int state, const struct parts_cp_com
 				cmd->edge_r, cmd->edge_g, cmd->edge_b, cmd->edge_weight,
 				cmd->char_space, cmd->line_space, state);
 		break;
-	case PARTS_CP_CMD_FILL_GRADATION_HORIZON:
-		WARNING("AddConstructProcess: FillGradationHorizon unimplemented");
+	case PARTS_CP_CMD_ONLY_ALPHA_TEXT:
+		add_text_to_cproc(parts_no,cmd->dx,cmd->dy,cmd->text,cmd->font_type,cmd->font_size,
+			cmd->font_r,cmd->font_g,cmd->font_b,cmd->bold_weight,
+			cmd->edge_r,cmd->edge_g,cmd->edge_b,cmd->edge_weight,
+			cmd->char_space,cmd->line_space,state,PARTS_CP_ONLY_ALPHA_TEXT);
 		break;
+	case PARTS_CP_CMD_ALPHA_BLEND_TEXT:
+		add_text_to_cproc(parts_no,cmd->dx,cmd->dy,cmd->text,cmd->font_type,cmd->font_size,
+			cmd->font_r,cmd->font_g,cmd->font_b,cmd->bold_weight,
+			cmd->edge_r,cmd->edge_g,cmd->edge_b,cmd->edge_weight,
+			cmd->char_space,cmd->line_space,state,PARTS_CP_ALPHA_BLEND_TEXT);
+		break;
+	case PARTS_CP_CMD_FILL_GRADATION_HORIZON: {
+		add_rgb_gradation(parts_no,
+			cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b,
+			cmd->r2, cmd->g2, cmd->b2, cmd->full_size, state);
+		break;
+	}
+	case PARTS_CP_CMD_DRAW_CIRCLE_AMAP:
+	case PARTS_CP_CMD_FILL_CIRCLE_AMAP: {
+		if (!parts_state_valid(state - 1))
+			break;
+		struct parts_cp_op *op = xcalloc(1, sizeof(*op));
+		op->type = PARTS_CP_CIRCLE_AMAP;
+		/* The radius-based circle factories write the same value to X and Y. */
+		op->circle = (struct parts_cp_circle){.x = cmd->dx, .y = cmd->dy,
+			.radius = cmd->radius_x, .alpha = cmd->a, .line_width = cmd->line_width,
+			.filled = cmd->type == PARTS_CP_CMD_FILL_CIRCLE_AMAP};
+		parts_add_cp_op(get_cproc(parts_no, state - 1), op);
+		break;
+	}
+	case PARTS_CP_CMD_FILL_POLYGON_ALPHA_BLEND: {
+		if (!parts_state_valid(state-1)) break;
+		struct parts_cp_op *op=xcalloc(1,sizeof(*op));
+		op->type=PARTS_CP_POLYGON_ALPHA_BLEND;
+		op->polygon.color=(SDL_Color){cmd->r,cmd->g,cmd->b,cmd->a};
+		op->polygon.round_corner=cmd->round_corner;
+		op->polygon.angle=cmd->angle;
+		if (cmd->positions && cmd->nr_positions>=6 && !(cmd->nr_positions%2) &&
+				cmd->nr_positions/2<=PARTS_MAX_POLYGON_POINTS) {
+			op->polygon.count=cmd->nr_positions/2;
+			op->polygon.points=xcalloc(op->polygon.count,sizeof(Point));
+			for (unsigned i=0;i<op->polygon.count;i++)
+				op->polygon.points[i]=(Point){cmd->positions[2*i],cmd->positions[2*i+1]};
+		}
+		parts_add_cp_op(get_cproc(parts_no,state-1),op);
+		break;
+	}
+	case PARTS_CP_CMD_FILL_CIRCLE_ALPHA_BLEND: {
+		if (!parts_state_valid(state-1)) break;
+		struct parts_cp_op *op=xcalloc(1,sizeof(*op));
+		op->type=PARTS_CP_CIRCLE_ALPHA_BLEND;
+		op->color_circle=(struct parts_cp_color_circle){cmd->dx,cmd->dy,cmd->radius_x,
+			{cmd->r,cmd->g,cmd->b,cmd->a}};
+		parts_add_cp_op(get_cproc(parts_no,state-1),op);
+		break;
+	}
+	case PARTS_CP_CMD_FILL_CIRCLE_AMAP_IN_RECT:
+	case PARTS_CP_CMD_FILL_CIRCLE_ALPHA_BLEND_IN_RECT:
+	case PARTS_CP_CMD_FILL_PIE_WITH_ALPHA_IN_RECT: {
+		if (!parts_state_valid(state - 1)) break;
+		struct parts_cp_op *op = xcalloc(1, sizeof(*op));
+		op->type = PARTS_CP_CIRCLE_IN_RECT;
+		op->circle_rect = (struct parts_cp_circle_rect){
+			.rect = {cmd->dx, cmd->dy, cmd->dw, cmd->dh},
+			.color = {cmd->r, cmd->g, cmd->b, cmd->a}, .command = cmd->type,
+			.start_angle = cmd->start_angle, .sweep_angle = cmd->sweep_angle, .angle = cmd->angle
+		};
+		parts_add_cp_op(get_cproc(parts_no, state - 1), op);
+		break;
+	}
+	case PARTS_CP_CMD_MUL_AMAP_GRADATION_HORIZON:
+	case PARTS_CP_CMD_MUL_AMAP_GRADATION_VERTICAL: {
+		if (!parts_state_valid(state - 1))
+			break;
+		struct parts_cp_op *op = xcalloc(1, sizeof(*op));
+		op->type = PARTS_CP_MUL_AMAP_GRADATION;
+		op->gradation = (struct parts_cp_gradation) {
+			.x = cmd->dx, .y = cmd->dy, .w = cmd->dw, .h = cmd->dh,
+			.first_a = cmd->a, .last_a = cmd->a2,
+			.horizontal = cmd->type == PARTS_CP_CMD_MUL_AMAP_GRADATION_VERTICAL,
+			.full_size = cmd->full_size,
+		};
+		parts_add_cp_op(get_cproc(parts_no, state - 1), op);
+		break;
+	}
 	case PARTS_CP_CMD_DRAW_RECT:
 		PE_AddDrawRectToPartsConstructionProcess(parts_no,
 				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b, state);
@@ -415,6 +553,12 @@ void PE_add_construct_process(int parts_no, int state, const struct parts_cp_com
 		break;
 	case PARTS_CP_CMD_DRAW_LINE:
 		WARNING("AddConstructProcess: DrawLine unimplemented");
+		break;
+	case PARTS_CP_CMD_CG_BLEND:
+		// A full CG is composited onto the existing canvas at its natural
+		// size. Resolve the dimensions when the deferred process is built.
+		PE_AddDrawCutCGToPartsConstructionProcess(parts_no, cmd->cg_name,
+				cmd->dx, cmd->dy, -1, -1, 0, 0, -1, -1, cmd->interp_type, state);
 		break;
 	default:
 		WARNING("AddConstructProcess: unknown command %d", cmd->type);
@@ -460,7 +604,9 @@ static bool build_fill(struct parts_construction_process *cproc, struct parts_cp
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b);
+	Texture *t = &cproc->common.texture;
+	gfx_fill(t, op->x, op->y, op->w < 0 ? t->w : op->w,
+			op->h < 0 ? t->h : op->h, op->r, op->g, op->b);
 	return true;
 }
 
@@ -468,7 +614,9 @@ static bool build_fill_alpha_color(struct parts_construction_process *cproc, str
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill_alpha_color(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b, op->a);
+	Texture *t = &cproc->common.texture;
+	gfx_fill_alpha_color(t, op->x, op->y, op->w < 0 ? t->w : op->w,
+			op->h < 0 ? t->h : op->h, op->r, op->g, op->b, op->a);
 	return true;
 }
 
@@ -476,7 +624,9 @@ static bool build_fill_amap(struct parts_construction_process *cproc, struct par
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill_amap(&cproc->common.texture, op->x, op->y, op->w, op->h, op->a);
+	Texture *t = &cproc->common.texture;
+	gfx_fill_amap(t, op->x, op->y, op->w < 0 ? t->w : op->w,
+			op->h < 0 ? t->h : op->h, op->a);
 	return true;
 }
 
@@ -509,14 +659,16 @@ static bool build_draw_cut_cg(struct parts_construction_process *cproc, struct p
 		return false;
 
 	struct cg *cg = asset_cg_load_by_name(op->cg_name->text, NULL);
-	assert(cg);
+	if (!cg)
+		return false;
 
 	Texture src;
 	gfx_init_texture_with_cg(&src, cg);
 	cg_free(cg);
 
-	gfx_copy_stretch_blend_amap(&cproc->common.texture, op->dx, op->dy, op->dw, op->dh,
-			&src, op->sx, op->sy, op->sw, op->sh);
+	gfx_copy_stretch_blend_amap(&cproc->common.texture, op->dx, op->dy,
+			op->dw < 0 ? src.w : op->dw, op->dh < 0 ? src.h : op->dh,
+			&src, op->sx, op->sy, op->sw < 0 ? src.w : op->sw, op->sh < 0 ? src.h : op->sh);
 	gfx_delete_texture(&src);
 	return true;
 }
@@ -559,6 +711,42 @@ static bool build_copy_text(struct parts_construction_process *cproc, struct par
 	return true;
 }
 
+static bool build_only_alpha_text(struct parts_construction_process *cproc, struct parts_cp_text *op)
+{
+	if (!cproc->common.texture.handle || !op->text || op->style.size<=0)
+		return false;
+	char *text=xstrdup(op->text->text);
+	int height=ceilf(text_style_height(&op->style)), y=op->y;
+	for (char *line=text;line;) {
+		char *next=strchr(line,'\n');
+		if (next) *next++='\0';
+		if (*line) {
+			int width=ceilf(gfx_size_text(&op->style,line)+max(0.f,-op->style.font_spacing));
+			gfx_fill_amap(&cproc->common.texture,op->x,y,width,height,0);
+			gfx_render_text_only_alpha(&cproc->common.texture,op->x,y,line,&op->style);
+		}
+		y+=height+op->line_space;
+		line=next;
+	}
+	free(text);
+	return true;
+}
+
+static bool build_alpha_blend_text(struct parts_construction_process *cproc, struct parts_cp_text *op)
+{
+	if (!cproc->common.texture.handle || !op->text || op->style.size<=0) return false;
+	char *text=xstrdup(op->text->text);
+	int height=ceilf(text_style_height(&op->style)), y=op->y;
+	for (char *line=text;line;) {
+		char *next=strchr(line,'\n');if (next) *next++='\0';
+		if (*line) gfx_render_text_blend_alpha(&cproc->common.texture,op->x,y,line,&op->style);
+		y+=height+op->line_space;
+		line=next;
+	}
+	free(text);
+	return true;
+}
+
 static bool build_gray_filter(struct parts_construction_process *cproc, struct parts_cp_filter *op)
 {
 	if (!cproc->common.texture.handle)
@@ -571,6 +759,64 @@ static bool build_gray_filter(struct parts_construction_process *cproc, struct p
 	}
 
 	gfx_copy_grayscale(&cproc->common.texture, x, y, &cproc->common.texture, x, y, w, h);
+	return true;
+}
+
+static bool build_blur_filter(struct parts_construction_process *cproc, struct parts_cp_blur *op)
+{
+	Texture *t = &cproc->common.texture;
+	if (!t->handle || op->radius < 0)
+		return false;
+	Rectangle requested = op->full_size ? (Rectangle){0, 0, t->w, t->h}
+		: (Rectangle){op->x, op->y, op->w, op->h};
+	Rectangle bounds = {0, 0, t->w, t->h}, r;
+	if (!SDL_IntersectRect(&requested, &bounds, &r) || !op->radius)
+		return true;
+	int radius = min(op->radius, (op->horizontal ? r.w : r.h) - 1);
+	if (!radius)
+		return true;
+	// Sampling a texture while drawing into it is undefined. Keep alpha on
+	// the destination and use the existing RGB blur against a stable copy.
+	Texture source = {0};
+	gfx_init_texture_rgba(&source, t->w, t->h, (SDL_Color){0});
+	gfx_copy_with_alpha_map(&source, 0, 0, t, 0, 0, t->w, t->h);
+	if (op->horizontal)
+		gfx_copy_width_blur(t, r.x, r.y, &source, r.x, r.y, r.w, r.h, radius);
+	else
+		gfx_copy_height_blur(t, r.x, r.y, &source, r.x, r.y, r.w, r.h, radius);
+	gfx_delete_texture(&source);
+	return true;
+}
+
+static bool build_mul_amap_gradation(struct parts_construction_process *cproc,
+		struct parts_cp_gradation *op)
+{
+	Texture *t = &cproc->common.texture;
+	if (!t->handle)
+		return false;
+	gfx_mul_amap_gradation(t, op->full_size ? 0 : op->x, op->full_size ? 0 : op->y,
+			op->full_size ? t->w : op->w, op->full_size ? t->h : op->h,
+			op->first_a, op->last_a, op->horizontal);
+	return true;
+}
+
+static bool build_rgb_gradation(struct parts_construction_process *cproc, struct parts_cp_rgb_gradation *op)
+{
+	Texture *texture = &cproc->common.texture;
+	if (!texture->handle)
+		return false;
+	gfx_fill_rgb_gradation_ud(texture, op->full_size ? 0 : op->x, op->full_size ? 0 : op->y,
+		op->full_size ? texture->w : op->w, op->full_size ? texture->h : op->h,
+		op->top_r, op->top_g, op->top_b, op->bottom_r, op->bottom_g, op->bottom_b);
+	return true;
+}
+
+static bool build_circle_amap(struct parts_construction_process *cproc, struct parts_cp_circle *op)
+{
+	Texture *texture = &cproc->common.texture;
+	if (!texture->handle)
+		return false;
+	gfx_circle_amap(texture, op->x, op->y, op->radius, op->alpha, op->line_width, op->filled);
 	return true;
 }
 
@@ -628,10 +874,58 @@ bool parts_build_construction_process(struct parts *parts,
 			if (!build_copy_text(cproc, &op->text))
 				return false;
 			break;
+		case PARTS_CP_ONLY_ALPHA_TEXT:
+			if (!build_only_alpha_text(cproc,&op->text)) return false;
+			break;
+		case PARTS_CP_ALPHA_BLEND_TEXT:
+			if (!build_alpha_blend_text(cproc,&op->text)) return false;
+			break;
 		case PARTS_CP_GRAY_FILTER:
 			if (!build_gray_filter(cproc, &op->filter))
 				return false;
 			break;
+		case PARTS_CP_BLUR_FILTER:
+			if (!build_blur_filter(cproc, &op->blur))
+				return false;
+			break;
+		case PARTS_CP_MUL_AMAP_GRADATION:
+			if (!build_mul_amap_gradation(cproc, &op->gradation))
+				return false;
+			break;
+		case PARTS_CP_RGB_GRADATION:
+			if (!build_rgb_gradation(cproc, &op->rgb_gradation))
+				return false;
+			break;
+		case PARTS_CP_CIRCLE_AMAP:
+			if (!build_circle_amap(cproc, &op->circle))
+				return false;
+			break;
+		case PARTS_CP_POLYGON_ALPHA_BLEND:
+			if (op->polygon.count<3 || op->polygon.count>PARTS_MAX_POLYGON_POINTS ||
+					!op->polygon.points || op->polygon.round_corner || op->polygon.angle) {
+				WARNING("FillPolygonAlphaBlend: invalid positions or unsupported RoundCorner/Angle (%u/%d/%d)",
+					op->polygon.count,op->polygon.round_corner,op->polygon.angle);
+				return false;
+			}
+			if (!cproc->common.texture.handle) return false;
+			gfx_polygon_alpha_blend(&cproc->common.texture,op->polygon.points,op->polygon.count,op->polygon.color);
+			break;
+		case PARTS_CP_CIRCLE_ALPHA_BLEND:
+			if (!cproc->common.texture.handle || op->color_circle.radius<0 || op->color_circle.radius>INT_MAX/2)
+				return false;
+			gfx_circle_alpha_blend(&cproc->common.texture,op->color_circle.x,op->color_circle.y,
+				op->color_circle.radius,op->color_circle.color);
+			break;
+		case PARTS_CP_CIRCLE_IN_RECT: {
+			struct parts_cp_circle_rect *c = &op->circle_rect;
+			if (!cproc->common.texture.handle || c->rect.w < 0 || c->rect.h < 0) return false;
+			bool pie = c->command == PARTS_CP_CMD_FILL_PIE_WITH_ALPHA_IN_RECT;
+			enum gfx_shape_write mode = pie ? GFX_SHAPE_REPLACE
+				: c->command == PARTS_CP_CMD_FILL_CIRCLE_AMAP_IN_RECT ? GFX_SHAPE_ALPHA : GFX_SHAPE_BLEND;
+			gfx_circle_in_rect(&cproc->common.texture, c->rect, c->color, mode,
+				pie ? c->start_angle % 360 + c->angle % 360 : 0, pie ? c->sweep_angle : 360);
+			break;
+		}
 		}
 	}
 	parts_dirty(parts);

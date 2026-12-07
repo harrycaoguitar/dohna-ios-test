@@ -14,14 +14,15 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
-uniform sampler2D tex;
 uniform float threshold;
 uniform float threshold2;
+uniform vec4 color;
 
 in vec2 tex_coord;
 out vec4 frag_color;
 
 void main() {
-	float rate = threshold + (threshold2 - threshold) * tex_coord.y;
-	frag_color = vec4(texture(tex, tex_coord).rgb, rate);
+	float axis = mix(tex_coord.y, tex_coord.x, color.r);
+	float rate = mix(threshold, threshold2, axis);
+	frag_color = vec4(0.0, 0.0, 0.0, rate);
 }

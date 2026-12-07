@@ -20,6 +20,8 @@
 #include "system4.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
+#include "system4/ain.h"
+#include "vm.h"
 
 #include "xsystem4.h"
 #include "parts_internal.h"
@@ -82,8 +84,29 @@ static const char *parts_text_append_char(struct parts_text *t, const char *str)
 	int width = max(1, (int)ceilf(gfx_size_char_extent(&t->ts, ch->ch)));
 	int height = max(1, (int)ceilf(text_style_height(&t->ts)));
 	ch->off = (Point){ pad, pad };
+	ch->edge = (Texture){0};
 	gfx_init_texture_rgba(&ch->t, width + 2 * pad, height + 2 * pad, (SDL_Color){0,0,0,0});
-	ch->advance = gfx_render_textf(&ch->t, pad, pad, ch->ch, &t->ts, false);
+	if (text_style_has_edge(&t->ts)) {
+		// Keep outlines separate so adjacent glyphs cannot erase earlier cores.
+		float edge = text_style_edge_width(&t->ts);
+		struct text_render_metrics metrics = {
+			.x = pad,
+			.y = pad + (gfx_text_advance_edges ? lroundf(edge + ceilf(t->ts.bold_width)) : 0),
+			.color = t->ts.edge_color,
+			.weight = gfx_int_to_font_weight(t->ts.weight), .edge_width = edge,
+			.scale_x = t->ts.scale_x, .space_scale_x = t->ts.space_scale_x,
+			.font_spacing = t->ts.font_spacing,
+			.edge_spacing = gfx_text_advance_edges ? edge + ceilf(t->ts.bold_width) : 0,
+			.mode = RENDER_COPY, .font_size = t->ts.font_size
+		};
+		gfx_init_texture_rgba(&ch->edge, ch->t.w, ch->t.h, (SDL_Color){0,0,0,0});
+		_gfx_render_text(&ch->edge, ch->ch, &metrics);
+		metrics.color = t->ts.color;
+		metrics.edge_width = t->ts.bold_width;
+		ch->advance = _gfx_render_text(&ch->t, ch->ch, &metrics);
+	} else {
+		ch->advance = gfx_render_textf(&ch->t, pad, pad, ch->ch, &t->ts, false);
+	}
 	line->width += ch->advance;
 	line->height = max(line->height, height);
 	return str + len;
@@ -121,6 +144,7 @@ void parts_text_free(struct parts_text *t)
 		struct parts_text_line *line = &t->lines[i];
 		for (int i = 0; i < line->nr_chars; i++) {
 			gfx_delete_texture(&line->chars[i].t);
+			gfx_delete_texture(&line->chars[i].edge);
 		}
 		free(line->chars);
 	}
@@ -171,6 +195,41 @@ struct string *PE_GetText(int parts_no, int state)
 	return parts_text_get(&parts->sprites[state].text);
 }
 
+void PE_GetPartsTextFontProperty(int parts_no, int *face, int *size,
+		int *r, int *g, int *b, float *bold, int *er, int *eg, int *eb, float *edge, int state)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || !parts_state_valid(--state) || parts->sprites[state].type != PARTS_SPRITE_TEXT)
+		return;
+	const struct text_style *style = &parts->sprites[state].text.ts;
+	*face = style->face;
+	*size = style->size;
+	*r = style->color.r;
+	*g = style->color.g;
+	*b = style->color.b;
+	*bold = style->bold_width;
+	*er = style->edge_color.r;
+	*eg = style->edge_color.g;
+	*eb = style->edge_color.b;
+	*edge = text_style_edge_width(&parts->sprites[state].text.ts);
+}
+
+int PE_GetTextCharSpace(int parts_no, int state)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || !parts_state_valid(--state) || parts->sprites[state].type != PARTS_SPRITE_TEXT)
+		return 0;
+	return parts->sprites[state].text.ts.font_spacing;
+}
+
+int PE_GetTextLineSpace(int parts_no, int state)
+{
+	struct parts *parts=parts_try_get(parts_no);
+	if (!parts || !parts_state_valid(--state) || parts->sprites[state].type!=PARTS_SPRITE_TEXT)
+		return 0;
+	return parts->sprites[state].text.line_space;
+}
+
 bool PE_AddPartsText(int parts_no, struct string *text, int state)
 {
 	if (!parts_state_valid(--state))
@@ -204,7 +263,9 @@ bool PE_SetFont(int parts_no, int type, int size, int r, int g, int b, float bol
 	text->ts.face = type;
 	text->ts.size = size;
 	text->ts.color = (SDL_Color) { r, g, b, 255 };
-	text->ts.weight = bold_weight * 1000;
+	// v14's float is an outline/dilation width, just like the independent
+	// BoldWeight setter and Pactex style field, not a second font-face weight.
+	text->ts.weight = AIN_VERSION_GTE(ain, 14, 0) ? FW_NORMAL : bold_weight * 1000;
 	text->ts.edge_color = (SDL_Color) { edge_r, edge_g, edge_b, 255 };
 	text_style_set_edge_width(&text->ts, edge_weight);
 	text->ts.bold_width = bold_weight;

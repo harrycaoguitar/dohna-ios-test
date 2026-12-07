@@ -264,6 +264,34 @@ float gfx_get_actual_font_size(unsigned face, float size)
 	return font->get_actual_size(font, size);
 }
 
+bool gfx_text_ink_bounds(struct text_style *ts, const char *text, int line_height, int line_space, Rectangle *bounds)
+{
+	struct font_size *size = text_style_font_size(ts);
+	enum font_weight weight = gfx_int_to_font_weight(ts->weight);
+	float edge = text_style_edge_width(ts), dilation = max(edge, ts->bold_width);
+	float spacing = gfx_text_advance_edges ? edge + ceilf(ts->bold_width) : 0;
+	float x = 0, left = INFINITY, right = -INFINITY, top = INFINITY, bottom = -INFINITY;
+	int y = size->y_offset + lroundf(spacing);
+	while (*text) {
+		if (*text == '\n') { x = 0; y += line_height + line_space; text++; continue; }
+		float scale = (*text == ' ' ? ts->space_scale_x : ts->scale_x) * config.text_x_scale;
+		struct glyph *g = font_get_glyph(size, char_to_code(text, size->font->charmap), weight);
+		x += spacing;
+		if (g && g->ink[weight].w) {
+			Rectangle ink = g->ink[weight];
+			left = fminf(left, x + (ink.x - dilation) * scale);
+			right = fmaxf(right, x + (ink.x + ink.w + dilation) * scale);
+			top = fminf(top, y + ink.y - dilation);
+			bottom = fmaxf(bottom, y + ink.y + ink.h + dilation);
+		}
+		if (g) x += g->advance * scale + ts->font_spacing + spacing;
+		text = sjis_skip_char(text);
+	}
+	if (!isfinite(left)) { *bounds = (Rectangle){0}; return false; }
+	*bounds = (Rectangle){floorf(left), floorf(top), ceilf(right) - floorf(left), ceilf(bottom) - floorf(top)};
+	return true;
+}
+
 float gfx_get_actual_font_size_round_down(unsigned face, float size)
 {
 	struct font *font = get_font(face);
@@ -287,22 +315,29 @@ float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm)
 
 		// render glyph
 		Texture *t = &glyph->t[tm->weight];
+		float render_scale_x = scale_x * config.text_x_scale;
 		if (tm->mode == RENDER_COPY) {
-			float x = pos_x - glyph->rect.x;
+			float x = pos_x - glyph->rect.x * render_scale_x;
 			int y = pos_y - glyph->rect.y;
-			gfx_draw_glyph(dst, x, y, t, tm->color, config.text_x_scale, tm->edge_width, false);
+			gfx_draw_glyph(dst, x, y, t, tm->color, render_scale_x, tm->edge_width, false);
 		} else if (tm->mode == RENDER_BLENDED) {
-			float x = pos_x - glyph->rect.x;
+			float x = pos_x - glyph->rect.x * render_scale_x;
 			int y = pos_y - glyph->rect.y;
-			gfx_draw_glyph(dst, x, y, t, tm->color, config.text_x_scale, tm->edge_width, true);
+			gfx_draw_glyph(dst, x, y, t, tm->color, render_scale_x, tm->edge_width, true);
 		} else if (tm->mode == RENDER_PMAP) {
-			gfx_draw_glyph_to_pmap(dst, pos_x, pos_y, t, glyph->rect, tm->color, config.text_x_scale);
+			gfx_draw_glyph_to_pmap(dst, pos_x, pos_y, t, glyph->rect, tm->color, render_scale_x);
 		} else if (tm->mode == RENDER_AMAP) {
-			gfx_draw_glyph_to_amap(dst, pos_x, pos_y, t, glyph->rect, config.text_x_scale);
+			gfx_draw_glyph_to_amap(dst, pos_x, pos_y, t, glyph->rect, render_scale_x);
+		} else if (tm->mode == RENDER_ALPHA_ONLY) {
+			gfx_draw_glyph_only_alpha(dst,pos_x-glyph->rect.x*render_scale_x,
+				pos_y-glyph->rect.y,t,render_scale_x,tm->edge_width);
+		} else if (tm->mode == RENDER_BLEND_ALPHA) {
+			gfx_draw_glyph_blend_alpha(dst,pos_x-glyph->rect.x*render_scale_x,
+				pos_y-glyph->rect.y,t,tm->color,render_scale_x,tm->edge_width);
 		}
 
 		// advance
-		pos_x += glyph->advance * scale_x * config.text_x_scale + tm->font_spacing;
+		pos_x += glyph->advance * render_scale_x + tm->font_spacing;
 		pos_x += tm->edge_spacing;
 	}
 	return pos_x - tm->x;
@@ -325,7 +360,8 @@ enum font_weight gfx_int_to_font_weight(int weight)
 	return (weight % 1000) < 551 ? FONT_WEIGHT_BOLD : FONT_WEIGHT_HEAVY;
 }
 
-float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend)
+static float render_text_mode(Texture *dst, float x, int y, char *msg,
+		struct text_style *ts, enum text_render_mode mode)
 {
 	enum font_weight weight = gfx_int_to_font_weight(ts->weight);
 	struct font_size *font_size = text_style_font_size(ts);
@@ -335,11 +371,10 @@ float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_styl
 		? edge_width + ceilf(ts->bold_width)
 		: 0.f;
 
-	enum text_render_mode mode = blend ? RENDER_BLENDED : RENDER_COPY;
 	if (edge_width > 0.01f) {
 		struct text_render_metrics metrics = {
 			.x = x,
-			.y = y,
+			.y = y + lroundf(edge_advance),
 			.color = ts->edge_color,
 			.weight = weight,
 			.edge_width = edge_width,
@@ -351,11 +386,12 @@ float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_styl
 			.font_size = font_size,
 		};
 		_gfx_render_text(dst, msg, &metrics);
-		mode = RENDER_BLENDED;  // core text is blended on top of the edge
+		if (mode != RENDER_ALPHA_ONLY && mode != RENDER_BLEND_ALPHA)
+			mode = RENDER_BLENDED;  // core text is blended on top of the edge
 	}
 	struct text_render_metrics metrics = {
 		.x = x,
-		.y = y,
+		.y = y + lroundf(edge_advance),
 		.color = ts->color,
 		.weight = weight,
 		.edge_width = ts->bold_width,
@@ -367,6 +403,21 @@ float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_styl
 		.font_size = font_size,
 	};
 	return _gfx_render_text(dst, msg, &metrics);
+}
+
+float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend)
+{
+	return render_text_mode(dst,x,y,msg,ts,blend?RENDER_BLENDED:RENDER_COPY);
+}
+
+float gfx_render_text_only_alpha(Texture *dst, float x, int y, char *msg, struct text_style *ts)
+{
+	return render_text_mode(dst,x,y,msg,ts,RENDER_ALPHA_ONLY);
+}
+
+float gfx_render_text_blend_alpha(Texture *dst, float x, int y, char *msg, struct text_style *ts)
+{
+	return render_text_mode(dst,x,y,msg,ts,RENDER_BLEND_ALPHA);
 }
 
 int gfx_render_text(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend)

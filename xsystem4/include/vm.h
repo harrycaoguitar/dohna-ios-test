@@ -185,6 +185,7 @@ int vm_save_image(const char *key, const char *path);
 int vm_save_hll_image(const char *key, const char *path);
 void vm_hll_resume_save(void);
 void vm_hll_resume_load(void);
+void vm_hll_msgbox_ok_cancel(void);
 void vm_load_image(const char *key, const char *path);
 struct page *vm_load_image_comments(const char *key, const char *path, int *success);
 int vm_write_image_comments(const char *key, const char *path, struct page *comments);

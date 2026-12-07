@@ -15,6 +15,7 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 
 #include "system4.h"
 #include "system4/ain.h"
@@ -25,8 +26,13 @@
 #include "asset_manager.h"
 #include "audio.h"
 #include "audio_meta.h"
+#include "mixer.h"
+#include "xsystem4.h"
 
-HLL_WARN_UNIMPLEMENTED( , void, KiwiSoundEngine, SetGlobalFocus, possibly_unused int nNum);
+static void KiwiSoundEngine_SetGlobalFocus(int enabled)
+{
+	mixer_set_global_focus(enabled != 0);
+}
 
 //int KiwiSoundEngine_Sound_GetGroupNum(int nCh);
 //static bool KiwiSoundEngine_Sound_PrepareFromFile(int ch, struct string *filename);
@@ -73,6 +79,49 @@ static int KiwiSoundEngine_GetSoundFileName(int num, struct string **file_name)
 		free_string(*file_name);
 	*file_name = string_ref(name ? name : &EMPTY_STRING);
 	return name != NULL;
+}
+
+static bool kiwi_filter_supported(const struct string *filter)
+{
+	if (!filter || !filter->size)
+		return true;
+	WARNING("KiwiSoundEngine audio filter is not implemented: %s", filter->text);
+	return false;
+}
+
+static bool KiwiSoundEngine_Prepare_with_filter(int id, struct string *name,
+		struct string *filter, bool streaming)
+{
+	return kiwi_filter_supported(filter) && audio_prepare(id, name, streaming);
+}
+
+static bool KiwiSoundEngine_PlaySe_with_filter(int id, struct string *name, struct string *filter)
+{
+	return kiwi_filter_supported(filter) && audio_se_play(id, name);
+}
+
+static int KiwiSoundEngine_GetMixerName(int id, struct string **name)
+{
+	const char *value = mixer_get_name(id);
+	if (!value)
+		return 0;
+	if (*name)
+		free_string(*name);
+	*name = make_string(value, strlen(value));
+	return 1;
+}
+
+static bool KiwiSoundEngine_GetMixerDefaultVolume(int id, int *volume)
+{
+	if (id < 0 || (unsigned)id >= config.mixer_nr_channels)
+		return false;
+	*volume = config.mixer_volumes[id];
+	return true;
+}
+
+static int KiwiSoundEngine_SetMixerName(int id, struct string *name)
+{
+	return mixer_set_name(id, name->text);
 }
 
 static bool rance9_bgm_exists(int num)
@@ -187,7 +236,15 @@ HLL_LIBRARY(KiwiSoundEngine,
 	    HLL_EXPORT(GetGroupNumFromFile, audio_get_group_by_name),
 	    HLL_EXPORT(GetGroupVolume, audio_get_group_volume),
 	    HLL_EXPORT(MillisecondsToSamples, KiwiSoundEngine_MillisecondsToSamples),
-	    HLL_EXPORT(GetSoundFileName, KiwiSoundEngine_GetSoundFileName)
+	    HLL_EXPORT(GetSoundFileName, KiwiSoundEngine_GetSoundFileName),
+	    HLL_EXPORT(GetMixerNumof, mixer_get_numof),
+	    HLL_EXPORT(GetMixerName, KiwiSoundEngine_GetMixerName),
+	    HLL_EXPORT(GetMixerVolume, mixer_get_volume),
+	    HLL_EXPORT(GetMixerDefaultVolume, KiwiSoundEngine_GetMixerDefaultVolume),
+	    HLL_EXPORT(GetMixerMute, mixer_get_mute),
+	    HLL_EXPORT(SetMixerName, KiwiSoundEngine_SetMixerName),
+	    HLL_EXPORT(SetMixerVolume, mixer_set_volume),
+	    HLL_EXPORT(SetMixerMute, mixer_set_mute)
 	);
 
 static void KiwiSoundEngine_PreLink(void)
@@ -203,4 +260,13 @@ static void KiwiSoundEngine_PreLink(void)
 	}
 	if (ain_get_library_function(ain, libno, "Prepare") >= 0)
 		audio_meta_load_timemap();
+	int prepare = ain_get_library_function(ain, libno, "Prepare");
+	if (prepare >= 0 && ain->libraries[libno].functions[prepare].nr_arguments == 4) {
+		static_library_replace(&lib_KiwiSoundEngine, "Prepare", KiwiSoundEngine_Prepare_with_filter);
+		// This runs before the sprite engine initializes the mixer device.
+		audio_meta_configure_mixers();
+	}
+	int play_se = ain_get_library_function(ain, libno, "PlaySe");
+	if (play_se >= 0 && ain->libraries[libno].functions[play_se].nr_arguments == 3)
+		static_library_replace(&lib_KiwiSoundEngine, "PlaySe", KiwiSoundEngine_PlaySe_with_filter);
 }

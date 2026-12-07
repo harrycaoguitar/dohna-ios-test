@@ -38,6 +38,7 @@
 struct font_ft {
 	struct font super;
 	FT_Face font;
+	void *font_data;
 	unsigned current_size;
 	unsigned nr_sizes;
 	struct font_size sizes[MAX_FONT_SIZES];
@@ -112,7 +113,7 @@ static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_l
 	// Expand the glyph bitmap to block size
 	for (int row = 0; row < glyph->rows && row + off_y < height; row++) {
 		for (int col = 0; col < glyph->width && col + off_x < width; col++) {
-			uint8_t p = glyph->buffer[row*glyph->width + col];
+			uint8_t p = glyph->buffer[row*glyph->pitch + col];
 			bitmap[(row+off_y)*width + (col+off_x)] = p;
 		}
 	}
@@ -158,6 +159,7 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 	// create texture from bitmap
 	FT_Bitmap *bitmap = &font->font->glyph->bitmap;
 	if (bitmap->pixel_mode == FT_PIXEL_MODE_GRAY) {
+		glyph->ink[weight] = font_bitmap_ink(bitmap->buffer, bitmap->width, bitmap->rows, bitmap->pitch);
 		glyph->rect = init_glyph_texture(t, bitmap, font->font->glyph->bitmap_left,
 				font->font->glyph->bitmap_top, size->size, half_width);
 	} else if (bitmap->pixel_mode == FT_PIXEL_MODE_MONO) {
@@ -173,12 +175,17 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 			if (tmp.buffer[i])
 				tmp.buffer[i] = 255;
 		}
+		glyph->ink[weight] = font_bitmap_ink(tmp.buffer, tmp.width, tmp.rows, tmp.pitch);
 		glyph->rect = init_glyph_texture(t, &tmp, font->font->glyph->bitmap_left,
 				font->font->glyph->bitmap_top, size->size, half_width);
 		FT_Bitmap_Done(ft_lib, &tmp);
 	} else {
 		WARNING("Font returned glyph with unsupported pixel mode");
 		return false;
+	}
+	if (glyph->ink[weight].w) {
+		glyph->ink[weight].x += max(0, font->font->glyph->bitmap_left);
+		glyph->ink[weight].y += max(0, (int)size->size - font->font->glyph->bitmap_top);
 	}
 
 	// Text is fixed-width by default (see 6addc80). With font-proportional
@@ -248,15 +255,14 @@ struct font *ft_font_load(const char *spec)
 	char *path = parse_font_spec(spec, &index);
 	struct font_ft *font = xcalloc(1, sizeof(struct font_ft));
 
-#ifdef __ANDROID__
-	// On Android, path may be an asset name which FT_New_Face cannot read
-	// directly, so use SDL_LoadFile to load the content into memory.
+#if defined(__ANDROID__) || defined(_WIN32)
+	// Android assets and Windows UTF-8 paths are not readable through
+	// FreeType's narrow fopen path. SDL handles both filesystem boundaries.
 	size_t size;
-	void *buf = SDL_LoadFile(path, &size);
-	if (!buf)
+	font->font_data = SDL_LoadFile(path, &size);
+	if (!font->font_data)
 		goto err;
-	if (FT_New_Memory_Face(ft_lib, buf, size, index, &font->font)) {
-		free(buf);
+	if (FT_New_Memory_Face(ft_lib, font->font_data, size, index, &font->font)) {
 		goto err;
 	}
 #else
@@ -266,9 +272,6 @@ struct font *ft_font_load(const char *spec)
 
 	if (!font->font->charmap) {
 		WARNING("Font '%s' doesn't contain unicode charmap", spec);
-#ifdef __ANDROID__
-		free(buf);
-#endif
 		goto err;
 	}
 	free(path);
@@ -282,6 +285,9 @@ struct font *ft_font_load(const char *spec)
 	return &font->super;
 
 err:
+	if (font->font)
+		FT_Done_Face(font->font);
+	SDL_free(font->font_data);
 	free(font);
 	free(path);
 	return NULL;

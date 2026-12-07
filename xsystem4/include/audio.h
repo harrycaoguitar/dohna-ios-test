@@ -18,6 +18,8 @@
 #define SYSTEM4_AUDIO_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #define AUDIO_NO_METADATA -1
 
@@ -34,6 +36,8 @@ bool audio_play_archive_data(struct archive_data *dfile);
 
 bool audio_id_exists(int id);
 bool audio_prepare(int id, struct string *name, bool streaming);
+// Consumes data on success and failure. Used by embedded movie audio.
+bool audio_prepare_from_memory(int id, uint8_t *data, size_t size, int group);
 bool audio_unprepare(int id);
 bool audio_play(int id);
 bool audio_stop(int id);

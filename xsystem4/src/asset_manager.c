@@ -64,6 +64,7 @@ struct asset_manager {
 	bool (*exists_by_name)(struct asset_manager *manager, const char *name, int *id_out);
 	struct archive_data *(*get_by_id)(struct asset_manager *manager, int id);
 	struct archive_data *(*get_by_name)(struct asset_manager *manager, const char *name, int *id_out);
+	void (*foreach_name)(struct asset_manager *manager, void (*visit)(const char *, void *), void *user);
 };
 
 // XXX: also used for AFAv1 in Daiteikoku, Shaman's Sanctuary
@@ -78,6 +79,14 @@ struct asset_manager_afa {
 };
 
 static struct asset_manager *assets[ASSET_TYPE_MAX] = {0};
+
+bool asset_foreach_name(enum asset_type type, void (*visit)(const char *name, void *user), void *user)
+{
+	if (type < 0 || type >= ASSET_TYPE_MAX || !assets[type] || !assets[type]->foreach_name)
+		return false;
+	assets[type]->foreach_name(assets[type], visit, user);
+	return true;
+}
 
 bool asset_manager_load_archive(enum asset_type type, const char *archive_name)
 {
@@ -254,6 +263,23 @@ static bool afa_exists_by_name(struct asset_manager *_manager, const char *name,
 	return false;
 }
 
+struct name_visitor { void (*visit)(const char *, void *); void *user; };
+
+static void afa_visit_name(struct archive_data *data, void *user)
+{
+	struct name_visitor *visitor = user;
+	visitor->visit(data->name, visitor->user);
+}
+
+static void afa_foreach_name(struct asset_manager *_manager, void (*visit)(const char *, void *), void *user)
+{
+	struct asset_manager_afa *manager = (struct asset_manager_afa*)_manager;
+	struct name_visitor visitor = {visit, user};
+	// Descriptors contain names without reading or decoding resource payloads.
+	for (int i = 0; i < MAX_ARCHIVES && manager->archives[i]; i++)
+		archive_for_each(&manager->archives[i]->ar, afa_visit_name, &visitor);
+}
+
 static void _ald_init(enum asset_type type, struct archive *ar)
 {
 	struct asset_manager_ald *manager = xcalloc(1, sizeof(struct asset_manager_ald));
@@ -303,6 +329,7 @@ static void afa_init(enum asset_type type, char *file)
 	manager->manager.get_by_id = afa_get_by_id;
 	manager->manager.exists_by_name = afa_exists_by_name;
 	manager->manager.get_by_name = afa_get_by_name;
+	manager->manager.foreach_name = afa_foreach_name;
 	manager->archives[0] = ar;
 	assets[type] = &manager->manager;
 

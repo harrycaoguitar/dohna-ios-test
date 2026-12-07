@@ -15,6 +15,7 @@
  */
 
 #include <stdbool.h>
+#include <limits.h>
 #include <time.h>
 #include <SDL.h>
 #include "system4.h"
@@ -24,6 +25,8 @@
 #include "gfx/private.h"
 #include "gfx/viewport.h"
 #include "input.h"
+#include "mixer.h"
+#include "parts.h"
 #include "scene.h"
 #include "vm.h"
 #include "xsystem4.h"
@@ -201,7 +204,61 @@ static SDL_FRect long_touch_finger_rect;
 #define LONG_TOUCH_DURATION 1000
 
 static float scroll_gesture_y;
+static bool two_finger_tap_pending;
+static Uint32 two_finger_down_ts;
 #define SCROLL_GESTURE_SENSITIVITY 0.02f  // 2% of screen height
+
+enum cursor_hide_reason { CURSOR_VISIBLE, CURSOR_IDLE, CURSOR_KEY, CURSOR_MESSAGE };
+static bool cursor_requested = true;
+static bool cursor_config[3];
+static enum cursor_hide_reason cursor_hidden;
+static Uint32 cursor_last_move;
+#define CURSOR_IDLE_TIMEOUT 3000
+
+static bool update_cursor(void)
+{
+	return SDL_ShowCursor(cursor_requested && cursor_hidden == CURSOR_VISIBLE ? SDL_ENABLE : SDL_DISABLE) >= 0;
+}
+
+void mouse_set_cursor_config(int type, bool enabled)
+{
+	if (type < 0 || type >= 3)
+		return;
+	cursor_config[type] = enabled;
+	if (type == 0 && enabled)
+		cursor_last_move = SDL_GetTicks();
+	if (!enabled && cursor_hidden == type + 1)
+		cursor_hidden = CURSOR_VISIBLE;
+	update_cursor();
+}
+
+bool mouse_is_hidden_by_game(void)
+{
+	return !cursor_requested;
+}
+
+void mouse_hide_by_step_message(void)
+{
+	if (cursor_config[2]) {
+		cursor_hidden = CURSOR_MESSAGE;
+		update_cursor();
+	}
+}
+
+static void cursor_physical_motion(void)
+{
+	cursor_last_move = SDL_GetTicks();
+	cursor_hidden = CURSOR_VISIBLE;
+	update_cursor();
+}
+
+static void cursor_key_input(void)
+{
+	if (cursor_config[1]) {
+		cursor_hidden = CURSOR_KEY;
+		update_cursor();
+	}
+}
 
 static enum sact_keycode sdl_to_sact_button(int button)
 {
@@ -241,6 +298,13 @@ static bool window_to_game(int wx, int wy, int *x, int *y)
 			sdl.w, sdl.h, wx, wy, x, y);
 }
 
+static bool touch_in_game(float tx, float ty)
+{
+	int ww, wh, x, y;
+	SDL_GetWindowSize(sdl.window, &ww, &wh);
+	return window_to_game((int)(tx * ww), (int)(ty * wh), &x, &y);
+}
+
 void mouse_get_pos(int *x, int *y)
 {
 	int wx, wy;
@@ -253,7 +317,7 @@ void mouse_get_pos(int *x, int *y)
 	window_to_game(wx, wy, x, y);
 }
 
-void mouse_set_pos(int x, int y)
+static bool game_to_window(int x, int y, SDL_Point *point)
 {
 	int ww, wh;
 	SDL_GetWindowSize(sdl.window, &ww, &wh);
@@ -262,14 +326,46 @@ void mouse_set_pos(int x, int y)
 #endif
 	SDL_Rect vp = sdl.viewport;
 	if (vp.w <= 0 || vp.h <= 0 || ww <= 0 || wh <= 0)
-		return;
+		return false;
+	point->x = gfx_logical_to_window(x, sdl.w, vp.x, vp.w, sdl.drawable_w, ww);
+	point->y = gfx_logical_to_window(y, sdl.h, vp.y, vp.h, sdl.drawable_h, wh);
+	return true;
+}
+
+void mouse_set_pos(int x, int y)
+{
+	SDL_Point point;
+	if (!game_to_window(x, y, &point)) return;
 	touch_position_valid = false;
-	int wx = gfx_logical_to_window(x, sdl.w, vp.x, vp.w, sdl.drawable_w, ww);
-	int wy = gfx_logical_to_window(y, sdl.h, vp.y, vp.h, sdl.drawable_h, wh);
-	SDL_WarpMouseInWindow(sdl.window, wx, wy);
+	SDL_WarpMouseInWindow(sdl.window, point.x, point.y);
+}
+
+void mouse_restore_touch_pos(int x, int y)
+{
+	if (game_to_window(x, y, &touch_position))
+		touch_position_valid = true;
 }
 
 static int wheel_dir = 0;
+static int parts_wheel_forward, parts_wheel_back;
+
+static void mouse_record_wheel(int direction)
+{
+	wheel_dir = direction;
+	if (direction > 0)
+		parts_wheel_forward = (int64_t)parts_wheel_forward + direction > INT_MAX
+			? INT_MAX : parts_wheel_forward + direction;
+	else
+		parts_wheel_back = (int64_t)parts_wheel_back - direction > INT_MAX
+			? INT_MAX : parts_wheel_back - direction;
+}
+
+void mouse_take_parts_wheel(int *forward, int *back)
+{
+	*forward = parts_wheel_forward;
+	*back = parts_wheel_back;
+	parts_wheel_forward = parts_wheel_back = 0;
+}
 
 void mouse_get_wheel(int *forward, int *back)
 {
@@ -284,7 +380,8 @@ void mouse_clear_wheel(void)
 
 bool mouse_show_cursor(bool show)
 {
-	return SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE) >= 0;
+	cursor_requested = show;
+	return update_cursor();
 }
 
 static void(*input_handler)(const char*);
@@ -293,6 +390,8 @@ static void(*key_handler)(int);
 
 static void key_event(SDL_KeyboardEvent *e, bool pressed)
 {
+	if (pressed)
+		cursor_key_input();
 	enum sact_keycode code = sdl_to_sact_key(e->keysym.scancode, e->keysym.mod);
 	if (code) {
 		key_state[code] = pressed;
@@ -315,6 +414,8 @@ static void mouse_event(SDL_MouseButtonEvent *e)
 
 static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 {
+	if (e->state == SDL_RELEASED && !touch_button)
+		return;
 	touch_position = (SDL_Point){e->x, e->y};
 	touch_position_valid = true;
 	if (e->state == SDL_PRESSED) {
@@ -347,9 +448,19 @@ static void clear_touch_buttons(void)
 	}
 	if (touch_button)
 		key_state[touch_button] = false;
+	key_state[VK_LBUTTON] = false;
 	touch_button = 0;
 	touch_next_transition = 0;
 	touch_position_valid = false;
+	// A canceled gesture must not synthesize a right-click when stale
+	// finger-up events arrive after a focus, viewport or app transition.
+	two_finger_tap_pending = false;
+	two_finger_down_ts = 0;
+	if (long_touch_start_timestamp)
+		key_state[VK_CONTROL] = false;
+	long_touch_start_timestamp = 0;
+	scroll_gesture_y = -1.0f;
+	PE_CancelInput();
 }
 
 #define JOYAXIS_DEADZONE 13500
@@ -613,6 +724,11 @@ void clear_key_handler(void)
 static void fire_deferred_events(void)
 {
 	uint32_t now = SDL_GetTicks();
+	if (cursor_config[0] && cursor_hidden == CURSOR_VISIBLE
+			&& now - cursor_last_move >= CURSOR_IDLE_TIMEOUT) {
+		cursor_hidden = CURSOR_IDLE;
+		update_cursor();
+	}
 
 	struct touch_button_event *ev = STAILQ_FIRST(&touch_buttons);
 	if (ev && (!touch_next_transition || SDL_TICKS_PASSED(now, touch_next_transition))) {
@@ -662,9 +778,11 @@ static void handle_window_event(SDL_Event *e)
 		break;
 	case SDL_WINDOWEVENT_FOCUS_GAINED:
 		keyboard_focus = true;
+		mixer_set_window_active(true);
 		break;
 	case SDL_WINDOWEVENT_FOCUS_LOST:
 		keyboard_focus = false;
+		mixer_set_window_active(false);
 		clear_touch_buttons();
 		break;
 	case SDL_WINDOWEVENT_SIZE_CHANGED:
@@ -704,11 +822,13 @@ void handle_events(void)
 			handle_window_event(&e);
 			break;
 		case SDL_APP_WILLENTERBACKGROUND:
+			mixer_set_window_active(false);
 			clear_touch_buttons();
 			long_touch_start_timestamp = 0;
 			key_state[VK_CONTROL] = false;
 			break;
 		case SDL_APP_DIDENTERFOREGROUND:
+			mixer_set_window_active(true);
 			gfx_update_screen_scale();
 			gfx_swap();
 			break;
@@ -753,16 +873,20 @@ void handle_events(void)
 		case SDL_MOUSEMOTION:
 			if (e.motion.which != SDL_TOUCH_MOUSEID) {
 				touch_position_valid = false;
+				if (e.motion.xrel || e.motion.yrel)
+					cursor_physical_motion();
 			} else if (touch_button && STAILQ_EMPTY(&touch_buttons)) {
 				touch_position = (SDL_Point){e.motion.x, e.motion.y};
 			}
 			break;
 		case SDL_MOUSEWHEEL:
-			wheel_dir = e.wheel.y;
+			mouse_record_wheel(e.wheel.y);
 			break;
 		case SDL_FINGERDOWN: {
-			static bool two_finger_tap_pending = false;
-			static Uint32 two_finger_down_ts = 0;
+			if (!touch_in_game(e.tfinger.x, e.tfinger.y)) {
+				clear_touch_buttons();
+				break;
+			}
 			int nf = SDL_GetNumTouchFingers(e.tfinger.touchId);
 			if (nf >= 2) {
 				// The user is about to start a multi-touch gesture.
@@ -822,12 +946,16 @@ void handle_events(void)
 			break;
 		case SDL_MULTIGESTURE:
 			if (e.mgesture.numFingers == 2) {
+				if (!touch_in_game(e.mgesture.x, e.mgesture.y)) {
+					clear_touch_buttons();
+					break;
+				}
 				if (scroll_gesture_y < 0.0f)
 					scroll_gesture_y = e.mgesture.y;
 				float dy = scroll_gesture_y - e.mgesture.y;
 				if (dy * dy > SCROLL_GESTURE_SENSITIVITY * SCROLL_GESTURE_SENSITIVITY) {
 					two_finger_tap_pending = false;
-					wheel_dir = dy < 0 ? 1 : -1;  // Swipe up to scroll down.
+					mouse_record_wheel(dy < 0 ? 1 : -1); // Swipe up to scroll down.
 					scroll_gesture_y = e.mgesture.y;
 				}
 			}
@@ -839,9 +967,13 @@ void handle_events(void)
 			break;
 		case SDL_CONTROLLERAXISMOTION:
 			controller_axis_event(&e.caxis);
+			if (abs(e.caxis.value) > JOYAXIS_DEADZONE)
+				cursor_key_input();
 			break;
 		case SDL_CONTROLLERBUTTONUP:
 		case SDL_CONTROLLERBUTTONDOWN:
+			if (e.type == SDL_CONTROLLERBUTTONDOWN)
+				cursor_key_input();
 			controller_button_event(&e.cbutton);
 			break;
 		case SDL_TEXTINPUT:

@@ -86,6 +86,7 @@ struct sound_motion {
 
 struct parts_text_char {
 	Texture t;
+	Texture edge;
 	char ch[4];
 	float advance;
 	Point off;
@@ -187,6 +188,7 @@ struct parts_gauge {
 	Texture cg;
 	int cg_no;
 	float rate;
+	float numerator, denominator;
 	bool reverse;
 };
 
@@ -205,7 +207,16 @@ enum parts_cp_op_type {
 	PARTS_CP_COPY_TEXT,
 	PARTS_CP_GRAY_FILTER,
 	PARTS_CP_FILL_WITH_ALPHA,
-#define PARTS_NR_CP_TYPES (PARTS_CP_FILL_WITH_ALPHA+1)
+	PARTS_CP_MUL_AMAP_GRADATION,
+	PARTS_CP_RGB_GRADATION,
+	PARTS_CP_CIRCLE_AMAP,
+	PARTS_CP_POLYGON_ALPHA_BLEND,
+	PARTS_CP_CIRCLE_ALPHA_BLEND,
+	PARTS_CP_ONLY_ALPHA_TEXT,
+	PARTS_CP_ALPHA_BLEND_TEXT,
+	PARTS_CP_BLUR_FILTER,
+	PARTS_CP_CIRCLE_IN_RECT,
+#define PARTS_NR_CP_TYPES (PARTS_CP_CIRCLE_IN_RECT+1)
 };
 
 struct parts_cp_create {
@@ -241,6 +252,48 @@ struct parts_cp_filter {
 	bool full_size;
 };
 
+struct parts_cp_gradation {
+	int x, y, w, h;
+	int first_a, last_a;
+	bool horizontal, full_size;
+};
+
+struct parts_cp_rgb_gradation {
+	int x, y, w, h;
+	int top_r, top_g, top_b, bottom_r, bottom_g, bottom_b;
+	bool full_size;
+};
+
+struct parts_cp_circle {
+	int x, y, radius, alpha, line_width;
+	bool filled;
+};
+
+#define PARTS_MAX_POLYGON_POINTS 32768
+struct parts_cp_polygon {
+	unsigned count;
+	Point *points;
+	SDL_Color color;
+	bool round_corner;
+	int angle;
+};
+
+struct parts_cp_color_circle {
+	int x, y, radius;
+	SDL_Color color;
+};
+
+struct parts_cp_blur {
+	int x, y, w, h, radius;
+	bool horizontal, full_size;
+};
+
+struct parts_cp_circle_rect {
+	Rectangle rect;
+	SDL_Color color;
+	int command, start_angle, sweep_angle, angle;
+};
+
 struct parts_cp_op {
 	TAILQ_ENTRY(parts_cp_op) entry;
 	enum parts_cp_op_type type;
@@ -251,6 +304,13 @@ struct parts_cp_op {
 		struct parts_cp_cut_cg cut_cg;
 		struct parts_cp_text text;
 		struct parts_cp_filter filter;
+		struct parts_cp_gradation gradation;
+		struct parts_cp_rgb_gradation rgb_gradation;
+		struct parts_cp_circle circle;
+		struct parts_cp_polygon polygon;
+		struct parts_cp_color_circle color_circle;
+		struct parts_cp_blur blur;
+		struct parts_cp_circle_rect circle_rect;
 	};
 };
 
@@ -349,6 +409,7 @@ struct parts_flat {
 struct parts_movie {
 	struct parts_common common;
 	int sprite_no;  // SACT sprite number used as movie render target
+	struct movie_context *mc;
 };
 
 enum parts_layout_type {
@@ -399,6 +460,8 @@ struct parts_params {
 	bool show;
 	uint8_t alpha;
 	struct { float x, y; } scale;
+	bool reverse_tb;
+	bool reverse_lr;
 	struct { float x, y, z; } rotation;
 	SDL_Color add_color;
 	SDL_Color multiply_color;
@@ -481,6 +544,22 @@ struct parts_scrollbar {
 	bool needs_compose;
 };
 
+struct parts_context;
+
+struct pe_msgwin {
+	int parts_no, text_no;
+	int area_x, area_y, area_w, area_h;
+	int font_face, font_size;
+	int fr, fg, fb;
+	float bold_weight;
+	int er, eg, eb;
+	float edge_weight;
+	float mul_color_rate, alpha_rate;
+	int char_space, line_space, speed;
+	bool wrapping, fixed;
+	struct string *text, *cg_name;
+};
+
 struct parts {
 	// The entry of the parts in the scene. It must be the first member. It is
 	// not related to sprites[].
@@ -521,7 +600,11 @@ struct parts {
 	bool pixel_decide;
 	bool lock_input_state;
 	bool want_save;
+	bool want_save_back_scene;
+	struct parts_context *context;
 	bool draggable;
+	bool wheelable;
+	int swipe_type;
 	int on_cursor_sound;
 	int on_click_sound;
 	struct string *sound_names[PARTS_NR_STATES];
@@ -545,6 +628,7 @@ struct parts {
 	struct string **uc_keys;
 	struct string **uc_vals;
 	int nr_uc_data;
+	struct pe_msgwin *msgwin;
 };
 
 #define PARTS_LIST_FOREACH(iter) TAILQ_FOREACH(iter, &parts_list, parts_list_entry)
@@ -602,8 +686,17 @@ extern struct parts_numeral_font *parts_numeral_fonts;
 extern int parts_nr_numeral_fonts;
 
 // for save.c
+struct parts_context *parts_context_create(Point origin);
+void parts_context_enter(struct parts_context *context);
+void parts_context_leave(struct parts_context *context);
+void parts_context_free(struct parts_context *context);
+void parts_context_publish_back_scene(struct parts_context *context);
+struct parts *parts_back_scene_get(int parts_no);
+Point parts_get_global_pos(void);
+bool parts_render_exchange_dirty(bool dirty);
 void parts_list_resort(struct parts *parts);
 void parts_component_dirty(struct parts *parts);
+void parts_layout_changed(struct parts *parts);
 void parts_recalculate_hitbox(struct parts *parts);
 bool parts_sprite_transform(struct parts *parts, struct parts_common *common, mat4 transform);
 void parts_world_transform(const struct parts *parts, mat4 transform);
@@ -737,6 +830,9 @@ enum parts_message_type {
 	PARTS_MSG_SCROLL         = 20,
 	PARTS_MSG_CHANGED        = 22,
 	PARTS_MSG_SELECTED       = 26,
+	PARTS_MSG_SWIPE_BEGIN    = 27,
+	PARTS_MSG_SWIPING        = 28,
+	PARTS_MSG_SWIPE_END      = 29,
 };
 
 void parts_msg_push(struct parts* parts, int type, const char *fmt, ...);

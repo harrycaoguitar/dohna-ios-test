@@ -166,6 +166,11 @@ static bool fnl_font_get_glyph(struct font_size *_size, struct glyph *glyph, uin
 	}
 
 	gfx_init_texture_rmap(&glyph->t[weight], width, height, pixels);
+	glyph->ink[weight] = font_bitmap_ink(pixels, width, height, width);
+	if (glyph->ink[weight].w) {
+		glyph->ink[weight].x -= off_x;
+		glyph->ink[weight].y -= off_y;
+	}
 	glyph->rect.x = off_x;
 	glyph->rect.y = off_y;
 	glyph->rect.w = block_width;

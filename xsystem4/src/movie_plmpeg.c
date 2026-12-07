@@ -32,12 +32,13 @@
 #include "xsystem4.h"
 
 #define PL_MPEG_IMPLEMENTATION
-#include "pl_mpeg.h"
+#include "movie_apeg.h"
 
 static Shader movie_shader;
 
 struct movie_context {
 	plm_t *plm;
+	struct apeg_context *apeg;
 	SDL_mutex *decoder_mutex;
 
 	plm_frame_t *pending_video_frame;
@@ -154,6 +155,12 @@ struct movie_context *movie_load(const char *filename)
 
 void movie_free(struct movie_context *mc)
 {
+	if (!mc) return;
+	if (mc->apeg) {
+		apeg_movie_free(mc->apeg);
+		free(mc);
+		return;
+	}
 	if (mc->voice >= 0)
 		mixer_stream_stop(mc->voice);
 
@@ -170,6 +177,8 @@ void movie_free(struct movie_context *mc)
 
 bool movie_play(struct movie_context *mc)
 {
+	if (!mc) return false;
+	if (mc->apeg) return apeg_movie_play_at(mc->apeg, 0);
 	// Start the audio stream.
 	mc->stream_time = 0.0;
 	mc->wall_time_ms = SDL_GetTicks();
@@ -183,6 +192,8 @@ bool movie_play(struct movie_context *mc)
 
 bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite)
 {
+	if (!mc) return false;
+	if (mc->apeg) return apeg_movie_draw(mc->apeg, sprite);
 	// Decode a frame, unless we already have one.
 	plm_frame_t *frame = mc->pending_video_frame;
 	mc->pending_video_frame = NULL;
@@ -247,11 +258,21 @@ bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite)
 
 bool movie_is_end(struct movie_context *mc)
 {
+	if (!mc) return true;
+	if (mc->apeg) {
+		apeg_update_clock(mc->apeg);
+		return mc->apeg->current_time_ms >= mc->apeg->end_time_ms;
+	}
 	return plm_has_ended(mc->plm);
 }
 
 int movie_get_position(struct movie_context *mc)
 {
+	if (!mc) return 0;
+	if (mc->apeg) {
+		apeg_update_clock(mc->apeg);
+		return mc->apeg->current_time_ms;
+	}
 	SDL_LockMutex(mc->timer_mutex);
 	int ms = mc->wall_time_ms ? mc->stream_time * 1000 + SDL_GetTicks() - mc->wall_time_ms : 0;
 	SDL_UnlockMutex(mc->timer_mutex);
@@ -260,8 +281,48 @@ int movie_get_position(struct movie_context *mc)
 
 bool movie_set_volume(struct movie_context *mc, int volume)
 {
+	if (!mc) return false;
+	if (mc->apeg) return !mc->apeg->has_audio ||
+		audio_fade(mc->apeg->sound_id, 0, max(0, min(volume, 100)) / 100.0f, false, FADE_CURVE_LINEAR);
 	mc->volume = volume;
 	if (mc->voice >= 0)
 		mixer_stream_set_volume(mc->voice, volume);
 	return true;
+}
+
+struct movie_context *movie_load_apeg(const char *filename, int sound_id, int sound_group)
+{
+	struct apeg_context *apeg = apeg_movie_load(filename, sound_id, sound_group);
+	if (!apeg) return NULL;
+	struct movie_context *mc = xcalloc(1, sizeof(*mc));
+	mc->apeg = apeg;
+	mc->voice = -1;
+	return mc;
+}
+
+bool movie_play_at(struct movie_context *mc, int time_ms)
+{
+	if (!mc) return false;
+	if (mc->apeg) return apeg_movie_play_at(mc->apeg, time_ms);
+	return time_ms == 0 && movie_play(mc);
+}
+
+bool movie_set_time(struct movie_context *mc, int time_ms)
+{
+	return mc && mc->apeg && apeg_movie_set_time(mc->apeg, time_ms);
+}
+
+int movie_get_end_time(struct movie_context *mc)
+{
+	return !mc ? 0 : mc->apeg ? mc->apeg->end_time_ms : (int)(plm_get_duration(mc->plm) * 1000);
+}
+
+int movie_get_width(struct movie_context *mc)
+{
+	return !mc ? 0 : mc->apeg ? mc->apeg->width : plm_get_width(mc->plm);
+}
+
+int movie_get_height(struct movie_context *mc)
+{
+	return !mc ? 0 : mc->apeg ? mc->apeg->height : plm_get_height(mc->plm);
 }

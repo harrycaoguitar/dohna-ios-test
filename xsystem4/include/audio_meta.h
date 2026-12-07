@@ -38,6 +38,7 @@ struct audio_meta {
 
 void audio_meta_load(void);
 void audio_meta_load_timemap(void);
+void audio_meta_configure_mixers(void);
 const struct audio_meta *audio_meta_get_by_number(enum asset_type type, int no);
 const struct audio_meta *audio_meta_get_by_name(const char *name);
 struct string *audio_meta_get_sound_name_by_number(int number);

@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <math.h>
 #include "system4.h"
 #include "system4/archive.h"
 #include "system4/ex.h"
@@ -24,6 +26,7 @@
 #include "system4/hashtable.h"
 #include "system4/little_endian.h"
 #include "system4/string.h"
+#include "system4/utfsjis.h"
 
 #include "asset_manager.h"
 #include "audio_meta.h"
@@ -251,6 +254,60 @@ void audio_meta_load_timemap(void)
 	load_timemap(ASSET_SOUND, "timemap_sound");
 	load_timemap(ASSET_VOICE, "timemap_voice");
 	index_timemap();
+}
+
+void audio_meta_configure_mixers(void)
+{
+	if (!config.ex_path)
+		return;
+	struct ex *ex = ex_read_file(config.ex_path);
+	if (!ex)
+		return;
+	char *key = utf2sjis("Ｅ＿声音群组設定", 0);
+	struct ex_table *table = ex_get_table(ex, key);
+	free(key);
+	if (!table)
+		goto done;
+	if (table->nr_columns != 3 || table->nr_rows > INT_MAX)
+		goto invalid;
+	int *volumes = xcalloc(table->nr_rows, sizeof(*volumes));
+	bool *seen = xcalloc(table->nr_rows, sizeof(*seen));
+	bool valid = true;
+	for (unsigned row = 0; row < table->nr_rows; row++) {
+		struct ex_value *id = get_cell(table, row, 0, EX_INT);
+		struct ex_value *parent = get_cell(table, row, 1, EX_INT);
+		struct ex_value *volume = get_cell(table, row, 2, EX_FLOAT);
+		if (!id || !parent || !volume || id->i < 0 || (unsigned)id->i >= table->nr_rows ||
+				seen[id->i] || parent->i != -1 || !isfinite(volume->f) ||
+				volume->f < 0 || volume->f > 1) {
+			valid = false;
+			break;
+		}
+		seen[id->i] = true;
+		volumes[id->i] = (int)(volume->f * 100 + 0.5f);
+	}
+	if (valid && config.mixer_nr_channels < table->nr_rows) {
+		size_t first = config.mixer_nr_channels;
+		config.mixer_channels = xrealloc(config.mixer_channels, table->nr_rows * sizeof(char *));
+		config.mixer_volumes = xrealloc(config.mixer_volumes, table->nr_rows * sizeof(int));
+		// Preserve configured IDs, names and gains. The EX table names its
+		// additional groups by numeric ID and declares them independent.
+		for (unsigned i = first; i < table->nr_rows; i++) {
+			char name[32];
+			snprintf(name, sizeof(name), "%u", i);
+			config.mixer_channels[i] = strdup(name);
+			config.mixer_volumes[i] = volumes[i];
+		}
+		config.mixer_nr_channels = table->nr_rows;
+	}
+	free(seen);
+	free(volumes);
+	if (valid)
+		goto done;
+invalid:
+	WARNING("Invalid or unsupported Kiwi mixer group settings");
+done:
+	ex_free(ex);
 }
 
 const struct audio_meta *audio_meta_get_by_number(enum asset_type type, int no)

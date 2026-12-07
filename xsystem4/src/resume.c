@@ -175,6 +175,9 @@ static struct rsave_heap_frame *frame_page_to_rsave(struct page *page, int slot)
 		assert(page->nr_vars == f->nr_vars);
 		vars = f->vars;
 		o->struct_ptr = page->local.struct_ptr;
+		if (o->struct_ptr >= 0 && (!page->local.receiver_seq ||
+				page->local.receiver_seq != heap_get_seq(o->struct_ptr)))
+			o->struct_ptr = -2; // expired receiver, distinct from a free function
 		o->env_slot = page->local.env_slot;
 	}
 	o->nr_types = page->nr_vars;
@@ -749,6 +752,11 @@ static void load_rsave_heap(struct rsave *save)
 		case RSAVE_DELEGATE: load_rsave_delegate(slot, save->heap[slot]); break;
 		case RSAVE_NULL: break;
 		}
+	}
+	// A referenced receiver may appear later in the heap image.
+	for (int i = 0; i < save->nr_heap_objs; i++) {
+		if (is_local_page_slot(i))
+			heap[i].page->local.receiver_seq = heap_get_seq(heap[i].page->local.struct_ptr);
 	}
 	heap_next_seq = save->next_seq;
 }

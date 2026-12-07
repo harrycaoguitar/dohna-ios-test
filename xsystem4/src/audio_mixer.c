@@ -23,11 +23,13 @@
 
 #include "system4.h"
 #include "system4/archive.h"
+#include "system4/file.h"
 #include "system4/utfsjis.h"
 
 #include "audio.h"
 #include "mixer.h"
 #include "xsystem4.h"
+#include "cJSON.h"
 
 #define clamp(min_value, max_value, value) min(max_value, max(min_value, value))
 #define muldiv(x, y, denom) ((int64_t)(x) * (int64_t)(y) / (int64_t)(denom))
@@ -101,6 +103,84 @@ static struct mixer *mixers = NULL;
 static int nr_mixers = 0;
 
 static SDL_AudioDeviceID audio_device = 0;
+static atomic_bool global_focus = true;
+static atomic_bool window_active = true;
+
+void mixer_set_global_focus(bool enabled)
+{
+	global_focus = enabled;
+}
+
+void mixer_set_window_active(bool active)
+{
+	window_active = active;
+}
+
+static const char mixer_preferences_file[] = "xsystem4-mixer.json";
+
+static bool mixer_load_preferences(void)
+{
+	if (!config.save_dir || !mixers)
+		return true;
+	char *path = path_join(config.save_dir, mixer_preferences_file);
+	if (!file_exists(path)) { free(path); return true; }
+	off_t size = file_size(path);
+	size_t len = 0;
+	char *data = size > 0 && size < 1024*1024 ? file_read(path, &len) : NULL;
+	cJSON *doc = data ? cJSON_ParseWithOpts(data, NULL, true) : NULL;
+	cJSON *version = cJSON_GetObjectItemCaseSensitive(doc, "version");
+	cJSON *groups = cJSON_GetObjectItemCaseSensitive(doc, "mixers");
+	bool ok = cJSON_IsNumber(version) && version->valuedouble == 1 &&
+		cJSON_IsArray(groups) && cJSON_GetArraySize(groups) == (int)config.mixer_nr_channels;
+	for (unsigned i = 0; ok && i < config.mixer_nr_channels; i++) {
+		cJSON *row = cJSON_GetArrayItem(groups, i);
+		cJSON *name = cJSON_GetObjectItemCaseSensitive(row, "name");
+		cJSON *volume = cJSON_GetObjectItemCaseSensitive(row, "volume");
+		cJSON *mute = cJSON_GetObjectItemCaseSensitive(row, "mute");
+		char *expected = sjis2utf(mixers[i].name, 0);
+		ok = cJSON_IsString(name) && !strcmp(name->valuestring, expected) &&
+			cJSON_IsNumber(volume) && volume->valuedouble == volume->valueint &&
+			volume->valueint >= 0 && volume->valueint <= 100 && cJSON_IsBool(mute);
+		free(expected);
+	}
+	// Validate the whole preference document before applying any group.
+	if (ok) for (unsigned i = 0; i < config.mixer_nr_channels; i++) {
+		cJSON *row = cJSON_GetArrayItem(groups, i);
+		mixers[i].mixer.gain = cJSON_GetObjectItemCaseSensitive(row, "volume")->valueint / 100.f;
+		mixers[i].muted = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "mute"));
+	}
+	if (!ok) WARNING("Invalid mixer preferences: %s", path);
+	cJSON_Delete(doc); free(data); free(path);
+	return ok;
+}
+
+bool mixer_save_preferences(void)
+{
+	if (!config.save_dir || !mixers)
+		return true;
+	cJSON *doc = cJSON_CreateObject();
+	cJSON_AddNumberToObject(doc, "version", 1);
+	cJSON *groups = cJSON_AddArrayToObject(doc, "mixers");
+	SDL_LockAudioDevice(audio_device);
+	for (unsigned i = 0; i < config.mixer_nr_channels; i++) {
+		cJSON *row = cJSON_CreateObject();
+		char *name = sjis2utf(mixers[i].name, 0);
+		cJSON_AddStringToObject(row, "name", name); free(name);
+		cJSON_AddNumberToObject(row, "volume", lroundf(mixers[i].mixer.gain * 100));
+		cJSON_AddBoolToObject(row, "mute", mixers[i].muted);
+		cJSON_AddItemToArray(groups, row);
+	}
+	SDL_UnlockAudioDevice(audio_device);
+	char *data = cJSON_PrintUnformatted(doc);
+	cJSON_Delete(doc);
+	char *path = path_join(config.save_dir, mixer_preferences_file);
+	char *temp = xmalloc(strlen(path) + 5);
+	sprintf(temp, "%s.tmp", path);
+	bool ok = data && file_write(temp, (uint8_t *)data, strlen(data)) && replace_file_utf8(temp, path);
+	if (!ok) { WARNING("Cannot save mixer preferences: %s", path); remove_utf8(temp); }
+	free(temp); free(path); free(data);
+	return ok;
+}
 
 /*
  * The SDL2 audio callback.
@@ -108,7 +188,9 @@ static SDL_AudioDeviceID audio_device = 0;
 static void audio_callback(possibly_unused void *data, Uint8 *stream, int len)
 {
 	sts_mixer_mix_audio(&master->mixer, stream, len / (sizeof(float) * 2));
-	if (master->muted) {
+	// Keep playback clocks advancing while focus policy suppresses output.
+	// This is separate from user mute and volume, which must survive refocus.
+	if (master->muted || (!global_focus && !window_active)) {
 		memset(stream, 0, len);
 	}
 }
@@ -701,6 +783,7 @@ void mixer_init(void)
 		.samples = CHUNK_SIZE,
 		.callback = audio_callback,
 	};
+	mixer_load_preferences();
 	audio_device = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
 	SDL_PauseAudioDevice(audio_device, 0);
 }

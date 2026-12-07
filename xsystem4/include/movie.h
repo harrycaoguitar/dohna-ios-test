@@ -17,15 +17,23 @@
 #ifndef SYSTEM4_MOVIE_H
 #define SYSTEM4_MOVIE_H
 
+#include <stdbool.h>
+
 struct movie_context;
 struct sact_sprite;
 
 struct movie_context *movie_load(const char *filename);
+struct movie_context *movie_load_apeg(const char *filename, int sound_id, int sound_group);
 void movie_free(struct movie_context *mc);
 bool movie_play(struct movie_context *mc);
+bool movie_play_at(struct movie_context *mc, int time_ms);
+bool movie_set_time(struct movie_context *mc, int time_ms);
 bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite);
 bool movie_is_end(struct movie_context *mc);
 int movie_get_position(struct movie_context *mc);
+int movie_get_end_time(struct movie_context *mc);
+int movie_get_width(struct movie_context *mc);
+int movie_get_height(struct movie_context *mc);
 bool movie_set_volume(struct movie_context *mc, int volume /* 0-100 */);
 
 #endif /* SYSTEM4_MOVIE_H */

@@ -32,6 +32,9 @@ enum fade_curve {
 #define FADE_CURVE_MAX FADE_CURVE_SQRT_IN
 
 void mixer_init(void);
+void mixer_set_global_focus(bool enabled);
+void mixer_set_window_active(bool active);
+bool mixer_save_preferences(void);
 int mixer_get_numof(void);
 const char *mixer_get_name(int n);
 int mixer_set_name(int n, const char *name);

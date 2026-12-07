@@ -86,6 +86,7 @@ struct page *alloc_page(enum page_type type, int type_index, int nr_vars)
 	if (type == LOCAL_PAGE) {
 		page->local.struct_ptr = -1;
 		page->local.env_slot = -1;
+		page->local.receiver_seq = 0;
 	}
 	return page;
 }
@@ -195,6 +196,11 @@ enum ain_data_type variable_type(struct page *page, int varno, int *struct_type,
 			*struct_type = page->array.struct_type;
 		if (array_rank)
 			*array_rank = page->array.rank - 1;
+		// In a packed value only its first slot owns an object. Interface
+		// offsets and optional tags are scalar metadata even if nonzero.
+		if (page->array.rank == 1 && page->array.elem_slots > 1 &&
+				varno % page->array.elem_slots != 0)
+			return AIN_INT;
 		return page->array.rank > 1 ? page->a_type : array_type(page->a_type);
 	case DELEGATE_PAGE:
 		// Delegate triples are handled separately: methods are weak, closures own their environment.
@@ -219,6 +225,20 @@ static bool delegate_has_environment(const union vm_value *entry)
 	return (uint32_t)entry[2].i == heap_get_seq(entry[0].i) && is_local_page_slot(entry[0].i);
 }
 
+// A closure owns its lexical frame. A method receiver stored in that
+// frame remains a weak reference, just like an ordinary delegate target.
+static bool delegate_target_alive(const union vm_value *entry)
+{
+	if ((uint32_t)entry[2].i != heap_get_seq(entry[0].i))
+		return false;
+	if (!is_local_page_slot(entry[0].i))
+		return true;
+	struct page *env = heap[entry[0].i].page;
+	if (env->local.struct_ptr == -1)
+		return true; // stand-alone closure
+	return env->local.receiver_seq && env->local.receiver_seq == heap_get_seq(env->local.struct_ptr);
+}
+
 static void delegate_retain_environment(const union vm_value *entry)
 {
 	if (delegate_has_environment(entry))
@@ -232,6 +252,29 @@ void delegate_release_environment(const union vm_value *entry, bool call_dtors)
 			heap_unref(entry[0].i);
 		else
 			exit_unref(entry[0].i);
+	}
+}
+
+static enum ain_data_type local_option_owner(struct page *page, int varno, const struct ain_type *type)
+{
+	const struct ain_type *payload = type->array_type;
+	if (!payload || payload->data != AIN_WRAP || !payload->array_type)
+		return AIN_VOID;
+	payload = payload->array_type;
+	int width = payload->data == AIN_IFACE || payload->data == AIN_IFACE_WRAP ? 2 : 1;
+	if (varno + width >= page->nr_vars || page->values[varno + width].i != 0)
+		return AIN_VOID;
+	switch (payload->data) {
+	case AIN_STRUCT:
+	case AIN_IFACE:
+	case AIN_IFACE_WRAP:
+		return AIN_REF_STRUCT;
+	case AIN_STRING:
+	case AIN_ARRAY:
+	case AIN_DELEGATE:
+		return payload->data;
+	default:
+		return AIN_VOID;
 	}
 }
 
@@ -249,6 +292,12 @@ void delete_page_vars(struct page *page)
 					dt == AIN_REF_FLOAT || dt == AIN_REF_LONG_INT))
 				continue;
 			const struct ain_type *inner = f->vars[i].type.array_type;
+			// An owned optional reference returned into a local still owns
+			// its Some payload after another reference is retained for return.
+			if (i >= f->nr_args && dt == AIN_OPTION)
+				dt = local_option_owner(page, i, &f->vars[i].type);
+			if (i >= f->nr_args && (dt == AIN_IFACE || dt == AIN_IFACE_WRAP))
+				dt = AIN_REF_STRUCT;
 			// A stored scalar reference has a retained page and a separate
 			// index slot. Parameters can instead borrow their caller's page.
 			if (i >= f->nr_args && dt == AIN_WRAP && inner &&
@@ -258,11 +307,19 @@ void delete_page_vars(struct page *page)
 			// A temporary interface return owns its object slot; the
 			// accompanying vtable offset is not a heap reference.
 			if (i >= f->nr_args && dt == AIN_WRAP && inner &&
-					(inner->data == AIN_IFACE || inner->data == AIN_IFACE_WRAP))
+					(inner->data == AIN_STRUCT || inner->data == AIN_IFACE || inner->data == AIN_IFACE_WRAP))
 				dt = AIN_REF_STRUCT;
 		}
 		if (page->type == STRUCT_PAGE && (dt == AIN_IFACE || dt == AIN_IFACE_WRAP)) {
 			dt = AIN_STRUCT;
+		}
+		if (page->type == STRUCT_PAGE && dt == AIN_WRAP) {
+			const struct ain_type *inner = ain->structures[page->index].members[i].type.array_type;
+			// Stored class/interface references own their target; the
+			// following interface-offset slot remains scalar metadata.
+			if (inner && (inner->data == AIN_STRUCT || inner->data == AIN_IFACE ||
+					inner->data == AIN_IFACE_WRAP))
+				dt = AIN_REF_STRUCT;
 		}
 		variable_fini(page->values[i], dt, true);
 	}
@@ -291,15 +348,18 @@ struct page *copy_page(struct page *src)
 	if (!src)
 		return NULL;
 	struct page *dst = alloc_page(src->type, src->index, src->nr_vars);
-	dst->array = src->array;
+	if (src->type == ARRAY_PAGE)
+		dst->array = src->array;
 	if (src->type == DELEGATE_PAGE) {
 		memcpy(dst->values, src->values, sizeof(union vm_value) * src->nr_vars);
 		for (int i = 0; i < src->nr_vars; i += 3)
 			delegate_retain_environment(dst->values + i);
 		return dst;
 	}
-	if (src->type == LOCAL_PAGE)
+	if (src->type == LOCAL_PAGE) {
+		dst->local = src->local;
 		heap_ref(src->local.env_slot);
+	}
 
 	if (copy_depth >= 32) {
 		memcpy(dst->values, src->values, sizeof(union vm_value) * src->nr_vars);
@@ -325,7 +385,11 @@ static enum ain_data_type elem_to_array_type(struct ain_type *t)
 	while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type)
 		elem = elem->array_type;
 	switch (elem->data) {
-	case AIN_STRUCT: return AIN_ARRAY_STRUCT;
+	case AIN_STRUCT:
+	case AIN_REF_STRUCT:
+	case AIN_IFACE:
+	case AIN_IFACE_WRAP:
+		return AIN_ARRAY_STRUCT;
 	case AIN_STRING: return AIN_ARRAY_STRING;
 	case AIN_FLOAT:  return AIN_ARRAY_FLOAT;
 	case AIN_BOOL:   return AIN_ARRAY_BOOL;
@@ -335,7 +399,7 @@ static enum ain_data_type elem_to_array_type(struct ain_type *t)
 	}
 }
 
-int alloc_struct(int no)
+static int alloc_struct_internal(int no, bool constructor_pending)
 {
 	struct ain_struct *s = &ain->structures[no];
 	int slot = heap_alloc_slot(VM_PAGE);
@@ -345,18 +409,29 @@ int alloc_struct(int no)
 			// System 4.3 emits DELETE/NEW for embedded structs in its
 			// generated constructor. A placeholder must not run a destructor
 			// for an object that has never acquired its resources.
-			heap[slot].page->values[i].i = AIN_VERSION_GTE(ain, 14, 0) && s->constructor > 0
+			heap[slot].page->values[i].i = AIN_VERSION_GTE(ain, 14, 0) && constructor_pending
 				? -1 : alloc_struct(s->members[i].type.struc);
 		} else if (s->members[i].type.data == AIN_ARRAY) {
 			int aslot = heap_alloc_slot(VM_PAGE);
 			struct ain_type *elem = s->members[i].type.array_type;
-			while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type)
+			int width = 1;
+			bool struct_refs = false;
+			while (elem && (elem->data == AIN_WRAP || elem->data == AIN_OPTION) && elem->array_type) {
+				if (elem->data == AIN_WRAP)
+					struct_refs = true;
+				else
+					width++;
 				elem = elem->array_type;
+			}
+			if (elem && (elem->data == AIN_IFACE || elem->data == AIN_IFACE_WRAP))
+				width++;
+			if (elem && elem->data == AIN_REF_STRUCT)
+				struct_refs = true;
 			struct page *ap = alloc_page(ARRAY_PAGE, elem_to_array_type(&s->members[i].type), 0);
 			ap->array.struct_type = (elem && elem->struc >= 0) ? elem->struc : s->members[i].type.struc;
 			ap->array.rank = 1;
-			ap->array.struct_refs = ap->a_type == AIN_ARRAY_STRUCT
-				&& s->members[i].type.array_type->data == AIN_WRAP;
+			ap->array.elem_slots = width;
+			ap->array.struct_refs = ap->a_type == AIN_ARRAY_STRUCT && struct_refs;
 			heap_set_page(aslot, ap);
 			heap[slot].page->values[i].i = aslot;
 		} else if (s->members[i].type.data == AIN_OPTION) {
@@ -375,6 +450,16 @@ int alloc_struct(int no)
 		}
 	}
 	return slot;
+}
+
+int alloc_struct(int no)
+{
+	return alloc_struct_internal(no, ain->structures[no].constructor > 0);
+}
+
+int alloc_struct_for_constructor(int no)
+{
+	return alloc_struct_internal(no, true);
 }
 
 void init_struct(int no, int slot)
@@ -589,7 +674,10 @@ struct page *array_popback(struct page *dst)
 	if (dst->array.rank != 1)
 		VM_ERROR("Tried popping from a multi-dimensional array");
 
-	union vm_value dims[1] = { (union vm_value) { .i = dst->nr_vars - 1 } };
+	int width = max(1, dst->array.elem_slots);
+	if (dst->nr_vars < width)
+		return dst;
+	union vm_value dims[1] = { (union vm_value) { .i = dst->nr_vars - width } };
 	if (dims[0].i == 0) {
 		struct page *np = alloc_page(ARRAY_PAGE, dst->a_type, 0);
 		np->array = dst->array;
@@ -903,13 +991,13 @@ int delegate_numof(struct page *page)
 
 	// garbage collection
 	for (int i = 0; i < page->nr_vars; i += 3) {
-		if (heap_get_seq(page->values[i].i) != page->values[i+2].i) {
-			for (int j = i+3; j < page->nr_vars; j += 3) {
-				page->values[j-3].i = page->values[j+0].i;
-				page->values[j-2].i = page->values[j+1].i;
-				page->values[j-1].i = page->values[j+2].i;
-			}
+		if (!delegate_target_alive(page->values + i)) {
+			union vm_value removed[3];
+			memcpy(removed, page->values + i, sizeof(removed));
 			page->nr_vars -= 3;
+			memmove(page->values + i, page->values + i+3,
+					(page->nr_vars - i) * sizeof(*page->values));
+			delegate_release_environment(removed, true);
 			i -= 3;
 		}
 	}
@@ -991,17 +1079,20 @@ bool delegate_get(struct page *page, int i, int *obj_out, int *fun_out)
 	if (page->type != DELEGATE_PAGE)
 		VM_ERROR("Not a delegate");
 	while (i*3 < page->nr_vars) {
-		if (heap_get_seq(page->values[i*3].i) == page->values[i*3+2].i) {
+		if (delegate_target_alive(page->values + i*3)) {
 			*obj_out = page->values[i*3].i;
 			*fun_out = page->values[i*3+1].i;
 			return true;
 		}
+		union vm_value removed[3];
+		memcpy(removed, page->values + i*3, sizeof(removed));
 		for (int j = (i + 1) * 3; j < page->nr_vars; j += 3) {
 			page->values[j-3].i = page->values[j+0].i;
 			page->values[j-2].i = page->values[j+1].i;
 			page->values[j-1].i = page->values[j+2].i;
 		}
 		page->nr_vars -= 3;
+		delegate_release_environment(removed, true);
 	}
 	return false;
 }

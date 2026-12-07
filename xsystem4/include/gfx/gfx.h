@@ -47,8 +47,8 @@ typedef struct shader {
 	GLuint world_transform;
 	GLuint view_transform;
 	GLuint texture;
-	GLuint vertex_pos;
-	GLuint vertex_uv;
+	GLint vertex_pos;
+	GLint vertex_uv;
 	void (*prepare)(struct gfx_render_job *, void *);
 } Shader;
 
@@ -150,6 +150,15 @@ void gfx_fill_amap(struct texture *dst, int x, int y, int w, int h, int a);
 void gfx_fill_amap_over_border(Texture *dst, int x, int y, int w, int h, int alpha, int border);
 void gfx_fill_amap_under_border(Texture *dst, int x, int y, int w, int h, int alpha, int border);
 void gfx_fill_amap_gradation_ud(Texture *dst, int x, int y, int w, int h, int up_a, int down_a);
+void gfx_mul_amap_gradation(Texture *dst, int x, int y, int w, int h, int first_a, int last_a, bool horizontal);
+void gfx_fill_rgb_gradation_ud(Texture *dst, int x, int y, int w, int h,
+		int top_r, int top_g, int top_b, int bottom_r, int bottom_g, int bottom_b);
+void gfx_circle_amap(Texture *dst, int x, int y, int radius, int alpha, int line_width, bool filled);
+void gfx_circle_alpha_blend(Texture *dst, int x, int y, int radius, SDL_Color color);
+enum gfx_shape_write { GFX_SHAPE_ALPHA, GFX_SHAPE_REPLACE, GFX_SHAPE_BLEND };
+void gfx_circle_in_rect(Texture *dst, Rectangle rect, SDL_Color color,
+		enum gfx_shape_write mode, int start_angle, int sweep_angle);
+void gfx_polygon_alpha_blend(Texture *dst, const Point *points, unsigned count, SDL_Color color);
 void gfx_fill_screen(Texture *dst, int x, int y, int w, int h, int r, int g, int b);
 void gfx_fill_multiply(Texture *dst, int x, int y, int w, int h, int r, int g, int b);
 void gfx_satur_dp_dpxsa(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h);
@@ -189,6 +198,8 @@ void gfx_copy_grayscale_reverse_LR_with_alpha_map(Texture *dst, int dx, int dy, 
 void gfx_draw_line(Texture *dst, int x0, int y0, int x1, int y1, int r, int g, int b);
 void gfx_draw_line_to_amap(Texture *dst, int x0, int y0, int x1, int y1, int a);
 void gfx_draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color, float scale_x, float bold_width, bool blend);
+void gfx_draw_glyph_only_alpha(Texture *dst, float dx, int dy, Texture *glyph, float scale_x, float bold_width);
+void gfx_draw_glyph_blend_alpha(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color, float scale_x, float bold_width);
 void gfx_draw_glyph_to_pmap(Texture *dst, float dx, int dy, Texture *glyph, Rectangle glyph_pos, SDL_Color color, float scale_x);
 void gfx_draw_glyph_to_amap(Texture *dst, float dx, int dy, Texture *glyph, Rectangle glyph_pos, float scale_x);
 void gfx_draw_quadrilateral(Texture *dst, Texture *src, struct gfx_vertex vertices[4]);

@@ -117,6 +117,14 @@ static void parts_construction_process_to_json(struct parts_construction_process
 		[PARTS_CP_DRAW_TEXT] = "draw_text",
 		[PARTS_CP_COPY_TEXT] = "copy_text",
 		[PARTS_CP_GRAY_FILTER] = "gray_filter",
+		[PARTS_CP_MUL_AMAP_GRADATION] = "mul_amap_gradation",
+		[PARTS_CP_RGB_GRADATION] = "rgb_gradation",
+		[PARTS_CP_CIRCLE_AMAP] = "circle_amap",
+		[PARTS_CP_POLYGON_ALPHA_BLEND] = "polygon_alpha_blend",
+		[PARTS_CP_CIRCLE_ALPHA_BLEND] = "circle_alpha_blend",
+		[PARTS_CP_ONLY_ALPHA_TEXT] = "only_alpha_text",
+		[PARTS_CP_ALPHA_BLEND_TEXT] = "alpha_blend_text",
+		[PARTS_CP_CIRCLE_IN_RECT] = "circle_in_rect",
 	};
 
 	cJSON *ops, *tmp;
@@ -175,6 +183,8 @@ static void parts_construction_process_to_json(struct parts_construction_process
 			break;
 		case PARTS_CP_DRAW_TEXT:
 		case PARTS_CP_COPY_TEXT:
+		case PARTS_CP_ONLY_ALPHA_TEXT:
+		case PARTS_CP_ALPHA_BLEND_TEXT:
 			cJSON_AddSjisToObject(obj, "text", op->text.text->text);
 			cJSON_AddItemToObjectCS(obj, "pos", tmp = cJSON_CreateObject());
 			cJSON_AddNumberToObject(tmp, "x", op->text.x);
@@ -188,6 +198,57 @@ static void parts_construction_process_to_json(struct parts_construction_process
 			cJSON_AddNumberToObject(obj, "w", op->filter.w);
 			cJSON_AddNumberToObject(obj, "h", op->filter.h);
 			cJSON_AddBoolToObject(obj, "full_size", op->filter.full_size);
+			break;
+		case PARTS_CP_MUL_AMAP_GRADATION:
+			cJSON_AddNumberToObject(obj, "x", op->gradation.x);
+			cJSON_AddNumberToObject(obj, "y", op->gradation.y);
+			cJSON_AddNumberToObject(obj, "w", op->gradation.w);
+			cJSON_AddNumberToObject(obj, "h", op->gradation.h);
+			cJSON_AddNumberToObject(obj, "first_alpha", op->gradation.first_a);
+			cJSON_AddNumberToObject(obj, "last_alpha", op->gradation.last_a);
+			cJSON_AddBoolToObject(obj, "horizontal", op->gradation.horizontal);
+			cJSON_AddBoolToObject(obj, "full_size", op->gradation.full_size);
+			break;
+		case PARTS_CP_RGB_GRADATION:
+			cJSON_AddNumberToObject(obj, "x", op->rgb_gradation.x);
+			cJSON_AddNumberToObject(obj, "y", op->rgb_gradation.y);
+			cJSON_AddNumberToObject(obj, "w", op->rgb_gradation.w);
+			cJSON_AddNumberToObject(obj, "h", op->rgb_gradation.h);
+			cJSON_AddNumberToObject(obj, "top_r", op->rgb_gradation.top_r);
+			cJSON_AddNumberToObject(obj, "top_g", op->rgb_gradation.top_g);
+			cJSON_AddNumberToObject(obj, "top_b", op->rgb_gradation.top_b);
+			cJSON_AddNumberToObject(obj, "bottom_r", op->rgb_gradation.bottom_r);
+			cJSON_AddNumberToObject(obj, "bottom_g", op->rgb_gradation.bottom_g);
+			cJSON_AddNumberToObject(obj, "bottom_b", op->rgb_gradation.bottom_b);
+			cJSON_AddBoolToObject(obj, "full_size", op->rgb_gradation.full_size);
+			break;
+		case PARTS_CP_CIRCLE_AMAP:
+			cJSON_AddNumberToObject(obj, "x", op->circle.x);
+			cJSON_AddNumberToObject(obj, "y", op->circle.y);
+			cJSON_AddNumberToObject(obj, "radius", op->circle.radius);
+			cJSON_AddNumberToObject(obj, "alpha", op->circle.alpha);
+			cJSON_AddNumberToObject(obj, "line_width", op->circle.line_width);
+			cJSON_AddBoolToObject(obj, "filled", op->circle.filled);
+			break;
+		case PARTS_CP_POLYGON_ALPHA_BLEND:
+			cJSON_AddNumberToObject(obj,"point_count",op->polygon.count);
+			cJSON_AddBoolToObject(obj,"round_corner",op->polygon.round_corner);
+			cJSON_AddNumberToObject(obj,"angle",op->polygon.angle);
+			break;
+		case PARTS_CP_CIRCLE_ALPHA_BLEND:
+			cJSON_AddNumberToObject(obj,"x",op->color_circle.x);
+			cJSON_AddNumberToObject(obj,"y",op->color_circle.y);
+			cJSON_AddNumberToObject(obj,"radius",op->color_circle.radius);
+			break;
+		case PARTS_CP_CIRCLE_IN_RECT:
+			cJSON_AddNumberToObject(obj, "x", op->circle_rect.rect.x);
+			cJSON_AddNumberToObject(obj, "y", op->circle_rect.rect.y);
+			cJSON_AddNumberToObject(obj, "w", op->circle_rect.rect.w);
+			cJSON_AddNumberToObject(obj, "h", op->circle_rect.rect.h);
+			cJSON_AddNumberToObject(obj, "command", op->circle_rect.command);
+			cJSON_AddNumberToObject(obj, "start_angle", op->circle_rect.start_angle);
+			cJSON_AddNumberToObject(obj, "sweep_angle", op->circle_rect.sweep_angle);
+			cJSON_AddNumberToObject(obj, "angle", op->circle_rect.angle);
 			break;
 		}
 	}
@@ -583,6 +644,9 @@ static void parts_list_print(struct parts *parts, int indent)
 				break;
 			case PARTS_CP_FILL_WITH_ALPHA:
 				sys_message(" fill-with-alpha");
+				break;
+			case PARTS_CP_MUL_AMAP_GRADATION:
+				sys_message(" mul-amap-gradation");
 				break;
 			case PARTS_CP_DRAW_RECT:
 				sys_message(" draw-rect");

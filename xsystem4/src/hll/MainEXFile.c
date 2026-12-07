@@ -18,18 +18,167 @@
 
 #include "system4/ain.h"
 #include "system4/ex.h"
+#include "system4/file.h"
 #include "system4/string.h"
 
 #include "xsystem4.h"
 #include "hll.h"
 #include "vm/heap.h"
 #include "vm/page.h"
+#include "iarray.h"
 
 #include "system4/utfsjis.h"
 
 static struct ex *ex;
 static struct ex_value **handles = NULL;
 static unsigned nr_handles = 0;
+static struct ex_value *snapshot_base;
+static uint64_t snapshot_fingerprint;
+
+static uint64_t snapshot_hash(uint64_t hash, const void *data, size_t len)
+{
+	const uint8_t *bytes = data;
+	for (size_t i = 0; i < len; i++)
+		hash = (hash ^ bytes[i]) * UINT64_C(1099511628211);
+	return hash;
+}
+
+static void snapshot_capture_base(void)
+{
+	snapshot_base = xcalloc(nr_handles, sizeof(*snapshot_base));
+	snapshot_fingerprint = UINT64_C(14695981039346656037);
+	// Bind deltas to the complete resource, including names and table schema.
+	// Handle IDs alone cannot distinguish differently grouped scalar values.
+	if (config.ex_path) {
+		size_t size;
+		uint8_t *image = file_read(config.ex_path, &size);
+		if (!image)
+			ERROR("Cannot fingerprint MainEX resource: %s", display_utf0(config.ex_path));
+		snapshot_fingerprint = snapshot_hash(snapshot_fingerprint, image, size);
+		free(image);
+	}
+	for (unsigned i = 0; i < ex->nr_blocks; i++)
+		snapshot_fingerprint = snapshot_hash(snapshot_fingerprint, ex->blocks[i].name->text, ex->blocks[i].name->size + 1);
+	for (unsigned i = 1; i < nr_handles; i++) {
+		if (!handles[i])
+			continue;
+		snapshot_base[i] = *handles[i];
+		snapshot_fingerprint = snapshot_hash(snapshot_fingerprint, &i, sizeof(i));
+		snapshot_fingerprint = snapshot_hash(snapshot_fingerprint, &handles[i]->type, sizeof(handles[i]->type));
+		if (handles[i]->type == EX_STRING) {
+			snapshot_base[i].s = string_ref(handles[i]->s);
+			snapshot_fingerprint = snapshot_hash(snapshot_fingerprint, handles[i]->s->text, handles[i]->s->size + 1);
+		} else if (handles[i]->type == EX_INT || handles[i]->type == EX_FLOAT) {
+			snapshot_fingerprint = snapshot_hash(snapshot_fingerprint, &handles[i]->i, sizeof(int32_t));
+		}
+	}
+}
+
+static bool MainEXFile_Save(struct page **data)
+{
+	if (!snapshot_base || (*data && ((*data)->type != ARRAY_PAGE ||
+			(*data)->a_type != AIN_ARRAY_INT || (*data)->array.rank != 1 || (*data)->array.elem_slots > 1)))
+		return false;
+	struct iarray_writer w;
+	iarray_init_writer(&w, "MXD");
+	iarray_write(&w, 1);
+	iarray_write(&w, (uint32_t)snapshot_fingerprint);
+	iarray_write(&w, snapshot_fingerprint >> 32);
+	iarray_write(&w, nr_handles);
+	unsigned count_pos = iarray_writer_pos(&w), count = 0;
+	iarray_write(&w, 0);
+	for (unsigned i = 1; i < nr_handles; i++) {
+		struct ex_value *v = handles[i], *base = &snapshot_base[i];
+		if (!v || v->type != base->type) {
+			iarray_free_writer(&w);
+			return false;
+		}
+		bool scalar = v->type == EX_INT || v->type == EX_FLOAT;
+		bool changed = scalar ? v->i != base->i
+			: v->type == EX_STRING && strcmp(v->s->text, base->s->text);
+		if (!changed)
+			continue;
+		iarray_write(&w, i);
+		iarray_write(&w, v->type);
+		if (scalar)
+			iarray_write(&w, v->i);
+		else
+			iarray_write_string(&w, v->s);
+		count++;
+	}
+	iarray_write_at(&w, count_pos, count);
+	struct page *next = iarray_to_page(&w);
+	iarray_free_writer(&w);
+	if (*data) {
+		delete_page_vars(*data);
+		free_page(*data);
+	}
+	*data = next;
+	return true;
+}
+
+static bool MainEXFile_Load(struct page **data)
+{
+	struct iarray_reader r;
+	if (!snapshot_base || !*data || (*data)->type != ARRAY_PAGE || (*data)->a_type != AIN_ARRAY_INT ||
+			(*data)->array.rank != 1 || (*data)->array.elem_slots > 1 ||
+			!iarray_init_reader(&r, *data, "MXD") || iarray_read(&r) != 1)
+		return false;
+	uint64_t fingerprint = (uint32_t)iarray_read(&r);
+	fingerprint |= (uint64_t)(uint32_t)iarray_read(&r) << 32;
+	if (fingerprint != snapshot_fingerprint || (unsigned)iarray_read(&r) != nr_handles)
+		return false;
+	int count = iarray_read(&r);
+	if (r.error || count < 0 || (unsigned)count >= nr_handles)
+		return false;
+	struct ex_value *pending = xcalloc(nr_handles, sizeof(*pending));
+	bool ok = true;
+	for (int i = 0; ok && i < count; i++) {
+		int id = iarray_read(&r), type = iarray_read(&r);
+		if (r.error || id <= 0 || (unsigned)id >= nr_handles || pending[id].type ||
+				!handles[id] || type != snapshot_base[id].type ||
+				(type != EX_INT && type != EX_FLOAT && type != EX_STRING)) {
+			ok = false;
+			break;
+		}
+		pending[id].type = type;
+		if (type == EX_STRING) {
+			pending[id].s = make_string("", 0);
+			int ch;
+			while (!r.error && (ch = iarray_read(&r))) {
+				bool lead = SJIS_2BYTE((char)ch);
+				bool pair = ch > 255 && ch <= 65535 && (ch & 255) && (ch >> 8) && lead;
+				bool single = ch >= -128 && ch <= 255 && (ch & 255) && !lead;
+				if (!pair && !single) {
+					r.error = 1;
+					break;
+				}
+				string_push_back(&pending[id].s, ch);
+			}
+		} else
+			pending[id].i = iarray_read(&r);
+		ok = !r.error;
+	}
+	ok = ok && !r.error && r.pos == r.size;
+	if (ok) {
+		// Tables/trees are immutable in this API; all scalar edits are deltas
+		// against the resource loaded at startup, keeping handles stable.
+		for (unsigned i = 1; i < nr_handles; i++) {
+			struct ex_value *v = handles[i], *value = pending[i].type ? &pending[i] : &snapshot_base[i];
+			if (v->type == EX_STRING) {
+				free_string(v->s);
+				v->s = string_ref(value->s);
+			} else if (v->type == EX_INT || v->type == EX_FLOAT) {
+				v->i = value->i;
+			}
+		}
+	}
+	for (unsigned i = 1; i < nr_handles; i++)
+		if (pending[i].type == EX_STRING)
+			free_string(pending[i].s);
+	free(pending);
+	return ok;
+}
 
 static int set_indices(struct ex_value *val, int id)
 {
@@ -117,10 +266,18 @@ static void MainEXFile_ModuleInit(void)
 	for (unsigned i = 0; i < ex->nr_blocks; i++) {
 		map_handles(&ex->blocks[i].val);
 	}
+	snapshot_capture_base();
 }
 
 static void MainEXFile_ModuleFini(void)
 {
+	if (snapshot_base) {
+		for (unsigned i = 1; i < nr_handles; i++)
+			if (snapshot_base[i].type == EX_STRING)
+				free_string(snapshot_base[i].s);
+		free(snapshot_base);
+		snapshot_base = NULL;
+	}
 	ex_free(ex);
 	ex = NULL;
 	free(handles);
@@ -713,6 +870,8 @@ HLL_LIBRARY(MainEXFile,
 	    HLL_EXPORT(_PreLink, MainEXFile_PreLink),
 	    HLL_EXPORT(_ModuleInit, MainEXFile_ModuleInit),
 	    HLL_EXPORT(_ModuleFini, MainEXFile_ModuleFini),
+	    HLL_EXPORT(Save, MainEXFile_Save),
+	    HLL_EXPORT(Load, MainEXFile_Load),
 	    HLL_EXPORT(ReloadDebugEXFile, MainEXFile_ReloadDebugEXFile),
 	    HLL_EXPORT(Handle, MainEXFile_Handle),
 	    HLL_EXPORT(AHandle, MainEXFile_AHandle),

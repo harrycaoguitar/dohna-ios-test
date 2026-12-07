@@ -47,7 +47,19 @@ struct glyph {
 	Rectangle rect;
 	float advance;
 	Texture t[NR_FONT_WEIGHTS];
+	Rectangle ink[NR_FONT_WEIGHTS];
 };
+
+static inline Rectangle font_bitmap_ink(const uint8_t *pixels, int width, int height, int pitch)
+{
+	int left = width, top = height, right = -1, bottom = -1;
+	for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+		if (pixels[y * pitch + x] <= 32) continue;
+		left = min(left, x); right = max(right, x);
+		top = min(top, y); bottom = max(bottom, y);
+	}
+	return right < left ? (Rectangle){0} : (Rectangle){left, top, right - left + 1, bottom - top + 1};
+}
 
 struct font_size {
 	float size;
@@ -95,6 +107,8 @@ enum text_render_mode {
 	RENDER_BLENDED,
 	RENDER_PMAP,
 	RENDER_AMAP,
+	RENDER_ALPHA_ONLY,
+	RENDER_BLEND_ALPHA,
 };
 
 struct text_render_metrics {
@@ -160,6 +174,8 @@ float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm);
 
 int gfx_render_text(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend);
 float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend);
+float gfx_render_text_only_alpha(Texture *dst, float x, int y, char *msg, struct text_style *ts);
+float gfx_render_text_blend_alpha(Texture *dst, float x, int y, char *msg, struct text_style *ts);
 void gfx_render_dash_text(Texture *dst, struct text_style *ts);
 void gfx_draw_text_to_amap(Texture *dst, int x, int y, char *text);
 void gfx_draw_text_to_pmap(Texture *dst, int x, int y, char *text);
@@ -167,6 +183,7 @@ float gfx_size_char_unstyled(struct text_style *ts, const char *ch);
 float gfx_size_char(struct text_style *ts, const char *ch);
 float gfx_size_char_extent(struct text_style *ts, const char *ch);
 float gfx_size_text(struct text_style *ts, const char *text);
+bool gfx_text_ink_bounds(struct text_style *ts, const char *text, int line_height, int line_space, Rectangle *bounds);
 float gfx_get_actual_font_size(unsigned face, float size);
 float gfx_get_actual_font_size_round_down(unsigned face, float size);
 

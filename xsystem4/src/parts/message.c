@@ -26,7 +26,7 @@
 #include "parts.h"
 #include "parts_internal.h"
 
-#define PARTS_MSG_MAX_VARS 4
+#define PARTS_MSG_MAX_VARS 5
 
 enum parts_msg_var_type {
 	PARTS_MSG_VAR_NONE = 0,
@@ -50,14 +50,16 @@ static STAILQ_HEAD(, parts_message) msg_queue =
 
 void parts_msg_push(struct parts* parts, int type, const char *fmt, ...)
 {
+	if (parts && parts->context)
+		return;
 	// Message system is introduced in Rance 9
 	if (!parts_multi_controller)
 		return;
 
 	struct parts_message *msg = xmalloc(sizeof(*msg));
-	msg->parts_no = parts->no;
-	msg->delegate_index = parts->event_delegate_index >= 0 ? parts->event_delegate_index : parts->delegate_index;
-	msg->unique_id = parts->unique_id;
+	msg->parts_no = parts ? parts->no : 0;
+	msg->delegate_index = parts ? (parts->event_delegate_index >= 0 ? parts->event_delegate_index : parts->delegate_index) : -1;
+	msg->unique_id = parts ? parts->unique_id : 0;
 	msg->type = type;
 	msg->nr_variables = 0;
 
@@ -125,6 +127,9 @@ static int parts_v14_message_type(enum parts_message_type type)
 	case PARTS_MSG_SCROLL: return 21;
 	case PARTS_MSG_SELECTED: return 25;
 	case PARTS_MSG_CHANGED: return 26;
+	case PARTS_MSG_SWIPE_BEGIN: return 27;
+	case PARTS_MSG_SWIPING: return 28;
+	case PARTS_MSG_SWIPE_END: return 29;
 	}
 	return -1;
 }

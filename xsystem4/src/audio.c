@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "system4.h"
+#include "system4/archive.h"
 #include "system4/string.h"
 
 #include "asset_manager.h"
@@ -581,6 +582,36 @@ static struct channel *audio_open_named(const char *name, bool streaming)
 }
 
 bool audio_id_exists(int id) { return id_pool_get(&channels, id) != NULL; }
+
+static void audio_memory_free(struct archive_data *data)
+{
+	free(data->data);
+	free(data);
+}
+
+static struct archive_ops audio_memory_ops = { .free_data = audio_memory_free };
+static struct archive audio_memory_archive = { .ops = &audio_memory_ops };
+
+bool audio_prepare_from_memory(int id, uint8_t *data, size_t size, int group)
+{
+	if (id < 0 || !data || !size) {
+		free(data);
+		return false;
+	}
+	struct archive_data *descriptor = xcalloc(1, sizeof(*descriptor));
+	*descriptor = (struct archive_data){ .size = size, .data = data,
+		.no = AUDIO_NO_METADATA, .archive = &audio_memory_archive };
+	struct channel *ch = channel_open_archive_data(descriptor);
+	if (!ch) return false;
+	if (!channel_set_mixer(ch, group)) {
+		channel_close(ch);
+		return false;
+	}
+	channel_set_loop_count(ch, 1);
+	struct channel *old = id_pool_set(&channels, id, ch);
+	if (old) channel_close(old);
+	return true;
+}
 
 bool audio_prepare(int id, struct string *name, bool streaming)
 {

@@ -71,6 +71,7 @@ struct page {
 		struct {
 			int struct_ptr;
 			int env_slot;
+			uint32_t receiver_seq;
 		} local;
 		// array-specific metadata
 		struct {
@@ -119,6 +120,7 @@ void delete_page(int slot);
 
 // structs
 int alloc_struct(int no);
+int alloc_struct_for_constructor(int no);
 void init_struct(int no, int slot);
 void delete_struct(int no, int slot);
 void create_struct(int no, union vm_value *var);

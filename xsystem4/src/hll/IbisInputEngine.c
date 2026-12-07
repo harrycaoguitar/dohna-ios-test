@@ -29,9 +29,6 @@ bool IbisInputEngine_Mouse_HideCursorByGame(bool hide)
 	return mouse_show_cursor(!hide);
 }
 
-//bool Mouse_IsHideCursorByGame(void);
-//void Mouse_HideByStepMessage(void);
-HLL_QUIET_UNIMPLEMENTED(, void, IbisInputEngine, Mouse_HideByStepMessage);
 
 static void IbisInputEngine_Joystick_ClearCaptureFlag(void)
 {
@@ -54,8 +51,8 @@ HLL_LIBRARY(IbisInputEngine,
 	    HLL_EXPORT(Mouse_GetPos, sact_Mouse_GetPos),
 	    HLL_EXPORT(Mouse_MovePosImmediately, IbisInputEngine_Mouse_MovePosImmediately),
 	    HLL_EXPORT(Mouse_HideCursorByGame, IbisInputEngine_Mouse_HideCursorByGame),
-	    HLL_TODO_EXPORT(Mouse_IsHideCursorByGame, IbisInputEngine_Mouse_IsHideCursorByGame),
-	    HLL_EXPORT(Mouse_HideByStepMessage, IbisInputEngine_Mouse_HideByStepMessage),
+	    HLL_EXPORT(Mouse_IsHideCursorByGame, mouse_is_hidden_by_game),
+	    HLL_EXPORT(Mouse_HideByStepMessage, mouse_hide_by_step_message),
 	    HLL_EXPORT(MouseWheel_ClearCount, mouse_clear_wheel),
 	    HLL_EXPORT(MouseWheel_GetCount, mouse_get_wheel),
 	    HLL_EXPORT(Key_IsDown, sact_Key_IsDown),

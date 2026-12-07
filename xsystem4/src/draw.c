@@ -72,6 +72,10 @@ static struct copy_shader fill_shader;
 static struct copy_shader fill_amap_over_border_shader;
 static struct copy_shader fill_amap_under_border_shader;
 static struct copy_shader fill_amap_gradation_ud_shader;
+static struct copy_shader fill_rgb_gradation_ud_shader;
+static struct copy_shader circle_amap_shader;
+static GLint circle_fill_color;
+static GLint circle_arc_degrees;
 static struct copy_shader hitbox_shader;
 static struct copy_shader hitbox_noblend_shader;
 static struct copy_shader amap_saturate_shader;
@@ -144,6 +148,10 @@ void gfx_draw_init(void)
 
 	// fill shader that fills the alpha map with a gradient
 	load_copy_shader(&fill_amap_gradation_ud_shader, "shaders/render.v.glsl", "shaders/fill_amap_gradation_ud.f.glsl");
+	load_copy_shader(&fill_rgb_gradation_ud_shader, "shaders/render.v.glsl", "shaders/fill_rgb_gradation_ud.f.glsl");
+	load_copy_shader(&circle_amap_shader, "shaders/render.v.glsl", "shaders/circle_amap.f.glsl");
+	circle_fill_color = glGetUniformLocation(circle_amap_shader.s.program, "fill_color");
+	circle_arc_degrees = glGetUniformLocation(circle_amap_shader.s.program, "arc_degrees");
 
 	// shader that discards texels that fail a hitbox test
 	load_copy_shader(&hitbox_shader, "shaders/render.v.glsl", "shaders/hitbox.f.glsl");
@@ -184,7 +192,7 @@ static void _run_copy_shader(Shader *s, Texture *dst, Texture *src, GLfloat src_
 	GLfloat scale_y = (GLfloat)data->h / data->sh;
 
 	mat4 mw_transform = MAT4(
-	     src_w * scale_x, 0,               0, -data->sx * scale_y,
+	     src_w * scale_x, 0,               0, -data->sx * scale_x,
 	     0,               src_h * scale_y, 0, -data->sy * scale_y,
 	     0,               0,               1, 0,
 	     0,               0,               0, 1);
@@ -571,6 +579,148 @@ void gfx_fill_amap_gradation_ud(Texture *dst, int x, int y, int w, int h, int up
 	data.threshold2 = down_a / 255.0;
 	run_fill_shader(&fill_amap_gradation_ud_shader.s, dst, &data);
 
+	restore_blend_mode();
+}
+
+void gfx_mul_amap_gradation(Texture *dst, int x, int y, int w, int h,
+		int first_a, int last_a, bool horizontal)
+{
+	if (w <= 0 || h <= 0)
+		return;
+	// Preserve RGB and multiply the existing alpha, including transparent texels.
+	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ZERO, GL_SRC_ALPHA);
+	struct copy_data data = COPY_DATA(x, y, 0, 0, w, h);
+	data.threshold = min(max(first_a, 0), 255) / 255.0;
+	data.threshold2 = min(max(last_a, 0), 255) / 255.0;
+	data.r = horizontal ? 1.0 : 0.0;
+	run_copy_shader(&fill_amap_gradation_ud_shader.s, dst, NULL, &data);
+	restore_blend_mode();
+}
+
+void gfx_fill_rgb_gradation_ud(Texture *dst, int x, int y, int w, int h,
+		int top_r, int top_g, int top_b, int bottom_r, int bottom_g, int bottom_b)
+{
+	if (w <= 0 || h <= 0)
+		return;
+	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ONE);
+	struct copy_data data = COPY_DATA(x, y, 0, 0, w, h);
+	data.r = min(max(top_r, 0), 255) / 255.0;
+	data.g = min(max(top_g, 0), 255) / 255.0;
+	data.b = min(max(top_b, 0), 255) / 255.0;
+	data.a = min(max(bottom_r, 0), 255) / 255.0;
+	data.threshold = min(max(bottom_g, 0), 255) / 255.0;
+	data.threshold2 = min(max(bottom_b, 0), 255) / 255.0;
+	run_copy_shader(&fill_rgb_gradation_ud_shader.s, dst, NULL, &data);
+	restore_blend_mode();
+}
+
+void gfx_circle_amap(Texture *dst, int x, int y, int radius, int alpha, int line_width, bool filled)
+{
+	if (radius <= 0 || (!filled && line_width <= 0))
+		return;
+	float half_width = filled ? 0 : line_width / 2.0f;
+	int bound = ceilf(radius + half_width);
+	glUseProgram(circle_amap_shader.s.program);
+	glUniform2f(circle_arc_degrees, 0, 360);
+	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
+	struct copy_data data = COPY_DATA(x - bound, y - bound, 0, 0, 2 * bound, 2 * bound);
+	data.r = radius;
+	data.g = bound;
+	data.b = half_width;
+	data.a = min(max(alpha, 0), 255) / 255.0;
+	data.threshold = filled;
+	run_copy_shader(&circle_amap_shader.s, dst, NULL, &data);
+	restore_blend_mode();
+}
+
+void gfx_circle_alpha_blend(Texture *dst, int x, int y, int radius, SDL_Color color)
+{
+	if (radius <= 0) return;
+	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	glUseProgram(circle_amap_shader.s.program);
+	glUniform2f(circle_arc_degrees, 0, 360);
+	glUniform3f(circle_fill_color, color.r/255.f, color.g/255.f, color.b/255.f);
+	struct copy_data data = COPY_DATA(x-radius, y-radius, 0, 0, 2*radius, 2*radius);
+	data.r = data.g = radius;
+	data.a = color.a/255.f;
+	data.threshold = 1;
+	run_copy_shader(&circle_amap_shader.s, dst, NULL, &data);
+	restore_blend_mode();
+}
+
+void gfx_circle_in_rect(Texture *dst, Rectangle rect, SDL_Color color,
+		enum gfx_shape_write mode, int start_angle, int sweep_angle)
+{
+	if (rect.w <= 0 || rect.h <= 0 || !sweep_angle) return;
+	int start = start_angle % 360;
+	int sweep = min(llabs((int64_t)sweep_angle), 360);
+	if (sweep_angle < 0) start = (start + sweep_angle % 360) % 360;
+	if (start < 0) start += 360;
+	if (mode == GFX_SHAPE_ALPHA)
+		glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
+	else if (mode == GFX_SHAPE_REPLACE)
+		glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+	else
+		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	glUseProgram(circle_amap_shader.s.program);
+	glUniform2f(circle_arc_degrees, start, sweep);
+	glUniform3f(circle_fill_color, color.r/255.f, color.g/255.f, color.b/255.f);
+	struct copy_data data = COPY_DATA(rect.x, rect.y, 0, 0, rect.w, rect.h);
+	data.r = data.g = 1;
+	data.a = color.a/255.f;
+	data.threshold = 1;
+	run_copy_shader(&circle_amap_shader.s, dst, NULL, &data);
+	restore_blend_mode();
+}
+
+static int polygon_compare_x(const void *left, const void *right)
+{
+	double a=*(const double *)left, b=*(const double *)right;
+	return (a>b)-(a<b);
+}
+
+void gfx_polygon_alpha_blend(Texture *dst, const Point *points, unsigned count, SDL_Color color)
+{
+	if (count < 3) return;
+	int left=dst->w, right=0, top=dst->h, bottom=0;
+	for (unsigned i=0;i<count;i++) {
+		left=min(left,points[i].x); right=max(right,points[i].x);
+		top=min(top,points[i].y); bottom=max(bottom,points[i].y);
+	}
+	left=max(0,left); right=min(dst->w,right);
+	top=max(0,top); bottom=min(dst->h,bottom);
+	if (left>=right || top>=bottom) return;
+	int width=right-left, height=bottom-top;
+	uint8_t *mask=xcalloc(width,height);
+	double *crossings=xmalloc(count*sizeof(*crossings));
+	for (int y=top;y<bottom;y++) {
+		double py=y+0.5;
+		unsigned n=0;
+		for (unsigned i=0,j=count-1;i<count;j=i++) {
+			double yi=points[i].y, yj=points[j].y;
+			if ((yi>py)!=(yj>py))
+				crossings[n++]=points[i].x+(py-yi)*((double)points[j].x-points[i].x)/(yj-yi);
+		}
+		qsort(crossings,n,sizeof(*crossings),polygon_compare_x);
+		for (unsigned i=0;i+1<n;i+=2) {
+			int begin=max(left,(int)ceil(crossings[i]-0.5));
+			int end=min(right,(int)ceil(crossings[i+1]-0.5));
+			if (end>begin) memset(mask+(size_t)(y-top)*width+begin-left,color.a,end-begin);
+		}
+	}
+	free(crossings);
+	Texture source={0};
+	GLint alignment; glGetIntegerv(GL_UNPACK_ALIGNMENT,&alignment);
+	glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+	gfx_init_texture_rmap(&source,width,height,mask);
+	glPixelStorei(GL_UNPACK_ALIGNMENT,alignment);
+	free(mask);
+	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	struct copy_data data=COPY_DATA(left,top,0,0,width,height);
+	data.r=color.r/255.f; data.g=color.g/255.f; data.b=color.b/255.f;
+	data.a=0;
+	run_copy_shader(&blend_rmap_color_shader.s,dst,&source,&data);
+	gfx_delete_texture(&source);
 	restore_blend_mode();
 }
 
@@ -1183,9 +1333,20 @@ void gfx_draw_quadrilateral(Texture *dst, Texture *src, struct gfx_vertex vertic
 }
 
 // XXX: Not an actual DrawGraph function; used for rendering text
-void gfx_draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color, float scale_x, float bold_width, bool blend)
+enum glyph_mode { GLYPH_COPY, GLYPH_BLEND, GLYPH_ALPHA_ONLY, GLYPH_BLEND_ALPHA };
+
+static void draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color,
+		float scale_x, float bold_width, enum glyph_mode mode)
 {
-	if (blend) {
+	if (mode==GLYPH_ALPHA_ONLY) {
+		// OnlyAlphaText combines the core and outline mask while preserving RGB.
+		// Same GL contract as AliceHub fded17bd504d26338a020548a929f1d3d730fd11.
+		glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ONE);
+		glBlendEquationSeparate(GL_FUNC_ADD, GL_MAX);
+	} else if (mode==GLYPH_BLEND_ALPHA) {
+		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
+		glBlendEquationSeparate(GL_FUNC_ADD, GL_MAX);
+	} else if (mode==GLYPH_BLEND) {
 		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
 	} else {
 		glBlendFunc(GL_ONE, GL_ZERO);
@@ -1209,6 +1370,24 @@ void gfx_draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color co
 	}
 
 	restore_blend_mode();
+}
+
+void gfx_draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color,
+		float scale_x, float bold_width, bool blend)
+{
+	draw_glyph(dst,dx,dy,glyph,color,scale_x,bold_width,blend?GLYPH_BLEND:GLYPH_COPY);
+}
+
+void gfx_draw_glyph_only_alpha(Texture *dst, float dx, int dy, Texture *glyph,
+		float scale_x, float bold_width)
+{
+	draw_glyph(dst,dx,dy,glyph,(SDL_Color){255,255,255,255},scale_x,bold_width,GLYPH_ALPHA_ONLY);
+}
+
+void gfx_draw_glyph_blend_alpha(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color,
+		float scale_x, float bold_width)
+{
+	draw_glyph(dst,dx,dy,glyph,color,scale_x,bold_width,GLYPH_BLEND_ALPHA);
 }
 
 void gfx_draw_glyph_to_pmap(Texture *dst, float dx, int dy, Texture *glyph, Rectangle glyph_pos, SDL_Color color, float scale_x)

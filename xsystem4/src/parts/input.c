@@ -22,6 +22,7 @@
 #include "asset_manager.h"
 #include "audio.h"
 #include "input.h"
+#include "parts.h"
 #include "xsystem4.h"
 #include "parts_internal.h"
 #include "hit-test.h"
@@ -46,8 +47,45 @@ static struct parts *drag_parts = NULL;
 static bool is_dragging = false;
 static Point drag_initial_pos;
 static Point drag_start_cursor;
+static Point drag_start_center;
+static int cancel_end_parts, cancel_end_updates;
 static struct parts *drop_target = NULL;
 static int input_scope_depth;
+static struct parts *swipe_parts;
+static bool is_swiping;
+static bool swipe_consumed;
+static Point swipe_start;
+static Point swipe_previous;
+static bool swipe_inertia;
+static int swipe_sample_time;
+static float swipe_velocity_x, swipe_velocity_y;
+static float swipe_position_x, swipe_position_y;
+
+void PE_StopSwipe(void)
+{
+	if (swipe_parts && is_swiping)
+		parts_msg_push(swipe_parts, PARTS_MSG_SWIPE_END, "");
+	swipe_parts = NULL;
+	is_swiping = false;
+	swipe_inertia = false;
+	swipe_velocity_x = swipe_velocity_y = 0;
+}
+
+void PE_SetSwipeType(int parts_no, int type)
+{
+	struct parts *part = parts_try_get(parts_no);
+	if (!part || type < 0 || type > 4)
+		return;
+	if (part == swipe_parts)
+		PE_StopSwipe();
+	part->swipe_type = type;
+}
+
+int PE_GetSwipeType(int parts_no)
+{
+	struct parts *part = parts_try_get(parts_no);
+	return part ? part->swipe_type : 0;
+}
 
 // A frame made by clearing the inside of a solid canvas must not
 // consume the pointer in the hole. Keep explicitly interactive
@@ -62,7 +100,8 @@ static bool parts_in_construct_hole(struct parts *parts, int state, float x, flo
 	if (!create || create->type != PARTS_CP_CREATE)
 		return false;
 	struct parts_cp_op *clear = TAILQ_NEXT(create, entry);
-	if (!clear || TAILQ_NEXT(clear, entry) || clear->type != PARTS_CP_FILL_AMAP || clear->fill.a)
+	if (!clear || TAILQ_NEXT(clear, entry) || clear->fill.a ||
+			(clear->type != PARTS_CP_FILL_AMAP && clear->type != PARTS_CP_FILL_WITH_ALPHA))
 		return false;
 	return x >= clear->fill.x && x - clear->fill.x < clear->fill.w &&
 		y >= clear->fill.y && y - clear->fill.y < clear->fill.h;
@@ -114,10 +153,45 @@ static void drag_state_reset(void)
 
 void parts_input_reset_drag(struct parts *parts)
 {
+	if (parts == swipe_parts) {
+		swipe_parts = NULL;
+		is_swiping = false;
+		swipe_inertia = false;
+	}
+	if (parts->no == cancel_end_parts)
+		cancel_end_parts = cancel_end_updates = 0;
 	if (parts == drag_parts)
 		drag_state_reset();
 	else if (parts == drop_target)
 		drop_target = NULL;
+}
+
+void PE_CancelInput(void)
+{
+	PE_StopSwipe();
+	if (drag_parts && is_dragging) {
+		mouse_restore_touch_pos(drag_start_center.x, drag_start_center.y);
+		// Script providers align the pointer to the component's centre and
+		// publish that offset even for a canceled end. Restore the original
+		// centre, not the original off-centre press, before ending.
+		if (AIN_VERSION_GTE(ain, 14, 0))
+			parts_msg_push(drag_parts, PARTS_MSG_DRAGGING, "iiiii",
+					drag_start_cursor.x, drag_start_cursor.y,
+					drag_start_center.x, drag_start_center.y, VK_LBUTTON);
+		parts_set_pos(drag_parts, drag_initial_pos);
+		if (AIN_VERSION_GTE(ain, 14, 0)) {
+			// Give script BeginUpdate observers one frame to discard their
+			// cached drop target after the pointer has been restored.
+			cancel_end_parts = drag_parts->no;
+			cancel_end_updates = 2;
+		} else
+			parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "");
+		if (drop_target)
+			parts_msg_push(drop_target, PARTS_MSG_DROP_LEAVE, "i", drag_parts->no);
+	}
+	drag_state_reset();
+	click_down_parts = 0;
+	prev_clicking = false;
 }
 
 static void play_parts_sound(int sound_no, struct string *sound_name)
@@ -125,6 +199,96 @@ static void play_parts_sound(int sound_no, struct string *sound_name)
 	audio_play_sound(sound_no);
 	if (sound_name && sound_name->size > 0)
 		audio_se_play(PARTS_SE_ID, sound_name);
+}
+
+static void parts_update_swipe(Point pos, bool clicking, int passed_time)
+{
+	if (!AIN_VERSION_GTE(ain, 14, 0) || !parts_began_click)
+		return;
+	if (clicking && !prev_clicking) {
+		bool stopping_fling = swipe_inertia;
+		PE_StopSwipe();
+		swipe_consumed = stopping_fling;
+		struct parts *part;
+		PARTS_LIST_FOREACH_REVERSE(part) {
+			if (part->disable_input_process || !parts_is_visible(part) ||
+					!parts_hittest(part, PARTS_STATE_DEFAULT, pos))
+				continue;
+			// Stop blocks a swipe target behind it, without claiming a gesture.
+			if (part->swipe_type == 4)
+				break;
+			if (part->swipe_type) {
+				swipe_parts = part;
+				swipe_start = swipe_previous = pos;
+				swipe_sample_time = 0;
+				break;
+			}
+			if (!part->pass_cursor)
+				break;
+		}
+	}
+	if (!swipe_parts)
+		return;
+	if (!parts_is_visible(swipe_parts) || swipe_parts->disable_input_process) {
+		PE_StopSwipe();
+		return;
+	}
+	if (swipe_inertia) {
+		// Integrate a decaying velocity in logical pixels. The time constant
+		// is independent of frame rate; no physical cursor motion is injected.
+		if (passed_time < 0 || passed_time > 100) {
+			PE_StopSwipe();
+			return;
+		}
+		float decay = expf(-passed_time / 180.0f);
+		swipe_position_x += swipe_velocity_x * 180.0f * (1 - decay);
+			swipe_position_y += swipe_velocity_y * 180.0f * (1 - decay);
+			swipe_velocity_x *= decay;
+			swipe_velocity_y *= decay;
+		Point next = {(int)lroundf(swipe_position_x), (int)lroundf(swipe_position_y)};
+		if (next.x != swipe_previous.x || next.y != swipe_previous.y) {
+			parts_msg_push(swipe_parts, PARTS_MSG_SWIPING, "iiiib",
+					swipe_start.x, swipe_start.y, next.x, next.y, true);
+			swipe_previous = next;
+		}
+		if (fabsf(swipe_velocity_x) < 0.02f && fabsf(swipe_velocity_y) < 0.02f)
+			PE_StopSwipe();
+		return;
+	}
+	// Discard stale velocity when the finger was held still before release.
+	swipe_sample_time = min(101, swipe_sample_time + max(0, min(passed_time, 101)));
+	if (!clicking) {
+		if (is_swiping && swipe_sample_time <= 100 &&
+				(fabsf(swipe_velocity_x) >= 0.05f || fabsf(swipe_velocity_y) >= 0.05f)) {
+			swipe_inertia = true;
+			swipe_position_x = swipe_previous.x;
+			swipe_position_y = swipe_previous.y;
+		} else
+			PE_StopSwipe();
+		return;
+	}
+	if (swipe_parts->swipe_type == 2)
+		pos.x = swipe_start.x;
+	if (swipe_parts->swipe_type == 3)
+		pos.y = swipe_start.y;
+	if (pos.x == swipe_previous.x && pos.y == swipe_previous.y)
+		return;
+	if (!is_swiping) {
+		parts_msg_push(swipe_parts, PARTS_MSG_SWIPE_BEGIN, "");
+		is_swiping = true;
+		swipe_consumed = true;
+		// The same press can still be a tap until it moves. Once captured
+		// as a swipe it must not activate the row at the release position.
+		click_down_parts = 0;
+		drag_state_reset();
+	}
+	parts_msg_push(swipe_parts, PARTS_MSG_SWIPING, "iiiib",
+			swipe_start.x, swipe_start.y, pos.x, pos.y, false);
+	float elapsed = max(1, swipe_sample_time);
+	swipe_velocity_x = fmaxf(-4, fminf(4, (pos.x - swipe_previous.x) / elapsed));
+	swipe_velocity_y = fmaxf(-4, fminf(4, (pos.y - swipe_previous.y) / elapsed));
+	swipe_sample_time = 0;
+	swipe_previous = pos;
 }
 
 static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clicking,
@@ -199,6 +363,10 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		drag_parts = parts;
 		drag_initial_pos = parts->local.pos;
 		drag_start_cursor = cur_pos;
+		drag_start_center = (Point){
+			PE_GetPartsUpperLeftPosX(parts->no, 1) + parts->sprites[0].common.w / 2,
+			PE_GetPartsUpperLeftPosY(parts->no, 1) + parts->sprites[0].common.h / 2
+		};
 
 		// KEY_TRIGGER message fires on press transition
 		parts_msg_push(parts, PARTS_MSG_KEY_TRIGGER, "i", VK_LBUTTON);
@@ -221,7 +389,7 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 	}
 
 	// click event: only if the click down event had same parts number
-	if ((parts_is_button(parts) || parts->clickable) && prev_clicking && !cur_clicking
+	if (!is_dragging && (parts_is_button(parts) || parts->clickable) && prev_clicking && !cur_clicking
 			&& click_down_parts == parts->no) {
 		play_parts_sound(parts->on_click_sound, parts->sound_names[PARTS_STATE_CLICKED]);
 		// Button widgets do not publish their click numbers through GetClickNumber.
@@ -246,12 +414,34 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 
 void PE_UpdateInputState(int passed_time)
 {
+	if (cancel_end_parts && --cancel_end_updates == 0) {
+		struct parts *part = parts_try_get(cancel_end_parts);
+		if (part) parts_msg_push(part, PARTS_MSG_DRAG_END, "ii", VK_LBUTTON, 2);
+		cancel_end_parts = 0;
+	}
 	Point cur_pos;
 	bool cur_clicking = key_is_down(VK_LBUTTON);
 	mouse_get_pos(&cur_pos.x, &cur_pos.y);
+	parts_update_swipe(cur_pos, cur_clicking, passed_time);
+	int wheel_forward, wheel_back;
+	mouse_take_parts_wheel(&wheel_forward, &wheel_back);
+	if (parts_began_click && (wheel_forward || wheel_back)) {
+		// The script dispatcher adds PartsNumber as the first callback
+		// argument; the two native message variables are forward and back.
+		parts_msg_push(NULL, PARTS_MSG_MOUSE_WHEEL, "ii", wheel_forward, wheel_back);
+		struct parts *target;
+		PARTS_LIST_FOREACH_REVERSE(target) {
+			if (!target->wheelable || target->disable_input_process || !parts_is_visible(target)
+					|| !parts_hittest(target, PARTS_STATE_DEFAULT, cur_pos))
+				continue;
+			parts_msg_push(target, PARTS_MSG_MOUSE_WHEEL, "ii", wheel_forward, wheel_back);
+			if (!target->pass_cursor)
+				break;
+		}
+	}
 
 	bool hover_consumed = false;
-	bool click_consumed = false;
+	bool click_consumed = swipe_consumed;
 	struct parts *parts;
 	// Iterate front-to-back (highest z first) for proper cursor consumption
 	PARTS_LIST_FOREACH_REVERSE(parts) {
@@ -263,17 +453,25 @@ void PE_UpdateInputState(int passed_time)
 	if (drag_parts && cur_clicking) {
 		bool cursor_moved = (cur_pos.x != parts_prev_pos.x ||
 				cur_pos.y != parts_prev_pos.y);
-		if (cursor_moved && drag_parts->draggable) {
+		bool moved_from_press = cur_pos.x != drag_start_cursor.x || cur_pos.y != drag_start_cursor.y;
+		if (cursor_moved && drag_parts->draggable && (is_dragging || moved_from_press)) {
 			Point new_pos = {
 				drag_initial_pos.x + (cur_pos.x - drag_start_cursor.x),
 				drag_initial_pos.y + (cur_pos.y - drag_start_cursor.y)
 			};
 			parts_set_pos(drag_parts, new_pos);
 			if (!is_dragging) {
-				parts_msg_push(drag_parts, PARTS_MSG_DRAG_BEGIN, "");
+				if (AIN_VERSION_GTE(ain, 14, 0))
+					parts_msg_push(drag_parts, PARTS_MSG_DRAG_BEGIN, "i", VK_LBUTTON);
+				else
+					parts_msg_push(drag_parts, PARTS_MSG_DRAG_BEGIN, "");
 			}
-			parts_msg_push(drag_parts, PARTS_MSG_DRAGGING, "iiii",
-					drag_start_cursor.x, drag_start_cursor.y, cur_pos.x, cur_pos.y);
+			if (AIN_VERSION_GTE(ain, 14, 0))
+				parts_msg_push(drag_parts, PARTS_MSG_DRAGGING, "iiiii",
+						drag_start_cursor.x, drag_start_cursor.y, cur_pos.x, cur_pos.y, VK_LBUTTON);
+			else
+				parts_msg_push(drag_parts, PARTS_MSG_DRAGGING, "iiii",
+						drag_start_cursor.x, drag_start_cursor.y, cur_pos.x, cur_pos.y);
 			is_dragging = true;
 		}
 
@@ -308,8 +506,22 @@ void PE_UpdateInputState(int passed_time)
 
 	// Release handling
 	if (prev_clicking && !cur_clicking) {
+		// In v14 a background click is addressed to the whole-screen
+		// listener (part 0), not to the decorative sprite under the cursor.
+		if (AIN_VERSION_GTE(ain, 14, 0) && parts_began_click && !is_dragging && !swipe_consumed &&
+				cur_pos.x >= 0 && cur_pos.y >= 0) {
+			struct parts *hit = click_down_parts ? parts_try_get(click_down_parts) : NULL;
+			if (!hit || (!hit->clickable && !hit->draggable &&
+					!parts_is_button(hit) && !parts_is_scrollbar(hit) &&
+					hit->type != PARTS_TYPE_CHECKBOX))
+				parts_msg_push(NULL, PARTS_MSG_MOUSE_CLICK, "iii",
+						cur_pos.x, cur_pos.y, VK_LBUTTON);
+		}
 		if (is_dragging && drag_parts && drag_parts->draggable) {
-			parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "");
+			if (AIN_VERSION_GTE(ain, 14, 0))
+				parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ii", VK_LBUTTON, 0);
+			else
+				parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "");
 		}
 		if (drop_target && drag_parts) {
 			parts_msg_push(drop_target, PARTS_MSG_DROPPED,
@@ -424,6 +636,7 @@ void PE_BeginInput(void)
 
 void PE_EndInput(void)
 {
+	PE_StopSwipe();
 	parts_began_click = false;
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
@@ -466,6 +679,19 @@ bool PE_IsEnableInput(void)
 void PE_SetDrag(int parts_no, bool enable)
 {
 	parts_get(parts_no)->draggable = !!enable;
+}
+
+void PE_SetWheelable(int parts_no, bool enable)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (parts)
+		parts->wheelable = enable;
+}
+
+bool PE_IsWheelable(int parts_no)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	return parts && parts->wheelable;
 }
 
 int PE_GetClickPartsNumber(void)

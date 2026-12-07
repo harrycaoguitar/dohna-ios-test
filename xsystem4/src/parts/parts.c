@@ -15,14 +15,17 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 
 #include "system4.h"
 #include "system4/cg.h"
 #include "system4/hashtable.h"
 #include "system4/string.h"
+#include "system4/utfsjis.h"
 
 #include "asset_manager.h"
 #include "audio.h"
+#include "movie.h"
 #include "vm/page.h"
 #include "xsystem4.h"
 #include "sact.h"
@@ -50,6 +53,22 @@ static struct hash_table *parts_table = NULL;
 
 static struct parts_params root_params = PARTS_PARAMS_INITIALIZER(0);
 
+struct parts_context {
+	struct parts_list parts;
+	struct parts_list dirty;
+	struct hash_table *table;
+	struct parts_controller_stack controllers;
+	struct parts_numeral_font *numeral_fonts;
+	int nr_numeral_fonts;
+	struct parts_params root;
+	bool render_dirty;
+};
+
+static struct parts_context *active_context;
+static struct parts_context *back_scene;
+
+static void parts_back_scene_render(struct sprite *sp);
+
 struct parts_controller_stack ctrl_stack;
 bool parts_multi_controller;
 
@@ -68,6 +87,7 @@ static void parts_init(struct parts *parts)
 	parts->delegate_index = -1;
 	parts->event_delegate_index = -1;
 	parts->want_save = true;
+	parts->want_save_back_scene = true;
 	parts->on_cursor_sound = -1;
 	parts->on_click_sound = -1;
 	parts->origin_mode = PARTS_ALIGN_TOP_LEFT;
@@ -93,6 +113,13 @@ void parts_component_dirty(struct parts *parts)
 	TAILQ_INSERT_TAIL(&dirty_list, parts, dirty_list_entry);
 }
 
+void parts_layout_changed(struct parts *parts)
+{
+	for (struct parts *parent = parts->parent; parent; parent = parent->parent)
+		if (parent->type == PARTS_TYPE_LAYOUTBOX)
+			parts_component_dirty(parent);
+}
+
 static void dirty_list_remove(struct parts *parts)
 {
 	if (parts->dirty)
@@ -101,6 +128,8 @@ static void dirty_list_remove(struct parts *parts)
 
 static int parts_get_sp_z(struct parts *parts)
 {
+	if (parts->context)
+		return INT_MIN / 2 + (parts_multi_controller ? max(0, PE_get_controller_index(parts->controller_no)) : 0);
 	if (!parts_multi_controller)
 		return parts->global.z;
 	// The system overlay controller sorts above any in-stack controller.
@@ -166,6 +195,9 @@ struct parts *parts_get(int parts_no)
 	struct parts *parts = parts_alloc();
 	parts->no = parts_no;
 	parts->controller_no = ctrl_stack.active;
+	parts->context = active_context;
+	if (active_context)
+		parts->sp.render = parts_back_scene_render;
 	slot->value = parts;
 	parts_list_insert(parts);
 	return parts;
@@ -219,6 +251,7 @@ static void parts_sprite_free(struct parts_sprite *sprite)
 		parts_flat_free(&sprite->flat);
 		break;
 	case PARTS_SPRITE_MOVIE:
+		movie_free(sprite->movie.mc);
 		// The texture is owned by the SACT sprite.
 		sprite->common.texture.handle = 0;
 		if (sprite->movie.sprite_no >= 0)
@@ -273,6 +306,7 @@ void parts_sprite_reset(struct parts_sprite *sprite, enum parts_sprite_type type
 	case PARTS_SPRITE_VGAUGE:
 		sprite->gauge.cg_no = -1;
 		sprite->gauge.rate = 0.0f;
+		sprite->gauge.denominator = 1.0f;
 		break;
 	case PARTS_SPRITE_3DLAYER:
 		sprite->layer3d.plugin = -1;
@@ -499,12 +533,14 @@ void parts_world_transform(const struct parts *parts, mat4 transform)
 		}
 		parts_transform_append(transform, parts->local.pos.x, parts->local.pos.y,
 			parts->local.rotation.x, parts->local.rotation.y, parts->local.rotation.z,
-			parts->local.scale.x, parts->local.scale.y);
+			parts->local.scale.x * (parts->local.reverse_lr ? -1 : 1),
+			parts->local.scale.y * (parts->local.reverse_tb ? -1 : 1));
 	} else {
 		glm_mat4_identity(transform);
 		parts_transform_append(transform, parts->global.pos.x, parts->global.pos.y,
 			parts->global.rotation.x, parts->global.rotation.y, parts->local.rotation.z,
-			parts->global.scale.x, parts->global.scale.y);
+			parts->global.scale.x * (parts->global.reverse_lr ? -1 : 1),
+			parts->global.scale.y * (parts->global.reverse_tb ? -1 : 1));
 	}
 }
 
@@ -587,6 +623,7 @@ void parts_set_show(struct parts *parts, bool show)
 		return;
 
 	parts->local.show = show;
+	parts_layout_changed(parts);
 	parts_update_global_show(parts, parts->parent ? parts->parent->global.show : true);
 	parts_dirty(parts);
 }
@@ -657,6 +694,8 @@ void parts_set_multiply_color(struct parts *parts, SDL_Color color)
 void parts_set_origin_mode(struct parts *parts, int origin_mode)
 {
 	parts->origin_mode = origin_mode;
+	if (parts->type == PARTS_TYPE_LAYOUTBOX)
+		parts_component_dirty(parts);
 	parts_recalculate_hitbox(parts);
 	parts_dirty(parts);
 }
@@ -760,6 +799,8 @@ void parts_set_rotation_z(struct parts *parts, float rot)
 
 void parts_set_dims(struct parts *parts, struct parts_common *common, int w, int h)
 {
+	if (common->w != w || common->h != h)
+		parts_layout_changed(parts);
 	common->w = w;
 	common->h = h;
 	parts_common_recalculate_hitbox(parts, common);
@@ -965,7 +1006,10 @@ static bool parts_numeral_update(struct parts *parts, struct parts_numeral *num)
 		*out = 0;
 		num->ts.font_spacing = num->space;
 		int pad = (int)ceilf(max(text_style_edge_width(&num->ts), num->ts.bold_width));
-		int w = max(1, (int)ceilf(gfx_size_text(&num->ts, text)) + 2 * pad);
+		// Advance includes trailing spacing. Negative spacing cannot trim
+		// the last glyph's ink from this single rasterized number.
+		float width = gfx_size_text(&num->ts, text) + max(0.f, -num->ts.font_spacing);
+		int w = max(1, (int)ceilf(width) + 2 * pad);
 		int h = max(1, (int)ceilf(num->ts.size) + 2 * pad);
 		gfx_delete_texture(&num->common.texture);
 		gfx_init_texture_blank(&num->common.texture, w, h);
@@ -1106,6 +1150,13 @@ static void parts_update_loop(struct parts *parts, int passed_time)
 	case PARTS_SPRITE_FLAT:
 		dirty = parts_flat_update(&parts->sprites[parts->state].flat, passed_time);
 		break;
+	case PARTS_SPRITE_MOVIE: {
+		struct parts_movie *movie = &parts->sprites[parts->state].movie;
+		struct sact_sprite *sprite = sact_try_get_sprite(movie->sprite_no);
+		if (movie->mc && sprite)
+			dirty = movie_draw(movie->mc, sprite);
+		break;
+	}
 	default:
 		break;
 	}
@@ -1128,6 +1179,18 @@ void parts_release(int parts_no)
 		return;
 
 	struct parts *parts = slot->value;
+	if (parts->msgwin) {
+		struct pe_msgwin *mw = parts->msgwin;
+		parts->msgwin = NULL;
+		struct parts *text = mw->text_no > 0 ? parts_try_get(mw->text_no) : NULL;
+		if (text && text != parts && text->sprites[0].type == PARTS_SPRITE_TEXT
+				&& (AIN_VERSION_GTE(ain, 14, 0) ? text->parent == parts : text->parent == parts->parent))
+			parts_release(text->no);
+		free_string(mw->text);
+		free_string(mw->cg_name);
+		free(mw);
+	}
+	parts_layout_changed(parts);
 	parts_input_reset_drag(parts);
 	parts_widget_free(parts);
 	parts_clear_motion(parts);
@@ -1168,6 +1231,8 @@ void parts_release(int parts_no)
 
 void parts_release_all(void)
 {
+	if (!active_context)
+		PE_ClearBackScene();
 	while (!TAILQ_EMPTY(&parts_list)) {
 		struct parts *parts = TAILQ_FIRST(&parts_list);
 		parts_release(parts->no);
@@ -1186,6 +1251,185 @@ void parts_release_all(void)
 	parts_nr_numeral_fonts = 0;
 }
 
+/* Inactive contexts own their list heads; repair the first link when swapping. */
+#define SWAP_PARTS_LIST(other, live, field) do { \
+	struct parts_list temporary = live; \
+	live = other; \
+	other = temporary; \
+	if (TAILQ_FIRST(&live)) \
+		TAILQ_FIRST(&live)->field.tqe_prev = &live.tqh_first; \
+	else \
+		live.tqh_last = &live.tqh_first; \
+	if (TAILQ_FIRST(&other)) \
+		TAILQ_FIRST(&other)->field.tqe_prev = &other.tqh_first; \
+	else \
+		other.tqh_last = &other.tqh_first; \
+} while (0)
+
+static void parts_context_swap(struct parts_context *context)
+{
+	SWAP_PARTS_LIST(context->parts, parts_list, parts_list_entry);
+	SWAP_PARTS_LIST(context->dirty, dirty_list, dirty_list_entry);
+	struct hash_table *table = parts_table;
+	parts_table = context->table;
+	context->table = table;
+	struct parts_controller_stack controllers = ctrl_stack;
+	ctrl_stack = context->controllers;
+	context->controllers = controllers;
+	struct parts_numeral_font *fonts = parts_numeral_fonts;
+	parts_numeral_fonts = context->numeral_fonts;
+	context->numeral_fonts = fonts;
+	int count = parts_nr_numeral_fonts;
+	parts_nr_numeral_fonts = context->nr_numeral_fonts;
+	context->nr_numeral_fonts = count;
+	struct parts_params root = root_params;
+	root_params = context->root;
+	context->root = root;
+	context->render_dirty = parts_render_exchange_dirty(context->render_dirty);
+}
+
+#undef SWAP_PARTS_LIST
+
+struct parts_context *parts_context_create(Point origin)
+{
+	struct parts_context *context = xcalloc(1, sizeof(*context));
+	TAILQ_INIT(&context->parts);
+	TAILQ_INIT(&context->dirty);
+	context->table = ht_create(1024);
+	context->root = PARTS_PARAMS_INITIALIZER(0);
+	context->root.pos = origin;
+	return context;
+}
+
+void parts_context_enter(struct parts_context *context)
+{
+	assert(context && !active_context);
+	parts_context_swap(context);
+	active_context = context;
+}
+
+void parts_context_leave(struct parts_context *context)
+{
+	assert(active_context == context);
+	active_context = NULL;
+	parts_context_swap(context);
+}
+
+void parts_context_free(struct parts_context *context)
+{
+	if (!context)
+		return;
+	parts_context_enter(context);
+	parts_release_all();
+	parts_context_leave(context);
+	ht_free_int(context->table);
+	free(context);
+}
+
+void PE_ClearBackScene(void)
+{
+	struct parts_context *old = back_scene;
+	back_scene = NULL;
+	parts_context_free(old);
+}
+
+void parts_context_publish_back_scene(struct parts_context *context)
+{
+	PE_ClearBackScene();
+	back_scene = context;
+	scene_dirty();
+}
+
+struct parts *parts_back_scene_get(int parts_no)
+{
+	return back_scene ? ht_get_int(back_scene->table, parts_no, NULL) : NULL;
+}
+
+Point parts_get_global_pos(void)
+{
+	return root_params.pos;
+}
+
+static void parts_back_scene_render(struct sprite *sp)
+{
+	struct parts *parts = (struct parts*)sp;
+	if (!parts->want_save_back_scene)
+		return;
+	/* Rendering only needs isolated lookups and the captured root transform. */
+	struct hash_table *front_table = parts_table;
+	struct parts_params front_root = root_params;
+	bool front_window = parts_message_window_show;
+	parts_table = parts->context->table;
+	root_params = parts->context->root;
+	parts_message_window_show = true;
+	parts_render(parts);
+	parts_message_window_show = front_window;
+	root_params = front_root;
+	parts_table = front_table;
+}
+
+void PE_SetWantSaveBackScene(int parts_no, bool enable)
+{
+	parts_get(parts_no)->want_save_back_scene = enable;
+}
+
+bool PE_IsWantSaveBackScene(int parts_no)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	return parts && parts->want_save_back_scene;
+}
+
+static bool back_scene_edit_begin(int parts_no)
+{
+	if (!parts_back_scene_get(parts_no))
+		return false;
+	parts_context_enter(back_scene);
+	return true;
+}
+
+static void back_scene_edit_end(void)
+{
+	PE_UpdateComponent(0);
+	parts_render_update();
+	parts_context_leave(back_scene);
+}
+
+void PE_SetFontColorForBackScene(int parts_no, int r, int g, int b, int state)
+{
+	struct parts *parts = parts_back_scene_get(parts_no);
+	if (!parts || !parts_state_valid(state - 1) ||
+		parts->sprites[state - 1].type != PARTS_SPRITE_TEXT)
+		return;
+	if (back_scene_edit_begin(parts_no)) {
+		PE_SetPartsFontColor(parts_no, r, g, b, state);
+		back_scene_edit_end();
+	}
+}
+
+void PE_SetMulColorForBackScene(int parts_no, int r, int g, int b)
+{
+	if (back_scene_edit_begin(parts_no)) {
+		PE_SetMultiplyColor(parts_no, r, g, b);
+		back_scene_edit_end();
+	}
+}
+
+void PE_SetAlphaForBackScene(int parts_no, int alpha)
+{
+	if (back_scene_edit_begin(parts_no)) {
+		PE_SetAlpha(parts_no, alpha);
+		back_scene_edit_end();
+	}
+}
+
+void PE_SetShowForBackScene(int parts_no, bool show)
+{
+	if (back_scene_edit_begin(parts_no)) {
+		PE_SetShow(parts_no, show);
+		back_scene_edit_end();
+	}
+}
+
 static bool parts_engine_initialized = false;
 
 void PE_enable_multi_controller(void)
@@ -1202,6 +1446,10 @@ bool PE_Init(void)
 		return true;
 	// XXX: Oyako Rankan doesn't call ChipmunkSpriteEngine.Init
 	sact_init(16, CHIPMUNK_SPRITE_ENGINE);
+	// Translated v14 layouts retain the FNL outline bearings when using a
+	// system font. Their negative character spacing already removes that padding.
+	if (AIN_VERSION_GTE(ain, 14, 0) && use_gbk)
+		gfx_text_advance_edges = true;
 	parts_table = ht_create(1024);
 	parts_render_init();
 	parts_debug_init();
@@ -1238,6 +1486,8 @@ static void parts_combine_params(struct parts_params *parent, struct parts_param
 	out->alpha = parent->alpha * (child->alpha / 255.0f);
 	out->scale.x = parent->scale.x * child->scale.x;
 	out->scale.y = parent->scale.y * child->scale.y;
+	out->reverse_tb = parent->reverse_tb != child->reverse_tb;
+	out->reverse_lr = parent->reverse_lr != child->reverse_lr;
 	out->rotation.x = parent->rotation.x + child->rotation.x;
 	out->rotation.y = parent->rotation.y + child->rotation.y;
 	out->rotation.z = parent->rotation.z + child->rotation.z;
@@ -1277,9 +1527,11 @@ static void parts_update_component(struct parts *parts)
 
 void parts_set_parent(struct parts *parts, struct parts *parent)
 {
+	parts_layout_changed(parts);
 	if (parts->parent)
 		TAILQ_REMOVE(&parts->parent->children, parts, child_list_entry);
 	parts->parent = parent;
+	parts_layout_changed(parts);
 	TAILQ_INSERT_TAIL(&parent->children, parts, child_list_entry);
 	parts->pending_parent = -1;
 
@@ -1483,6 +1735,14 @@ int PE_GetPartsCGNumber(int parts_no, int state)
 	return parts_get_cg(parts_get(parts_no), state)->no;
 }
 
+int PE_GetPartsCGDeform(int parts_no, int state)
+{
+	if (!parts_state_valid(--state))
+		return 0;
+	struct parts *parts = parts_try_get(parts_no);
+	return parts ? parts->sprite_deform : 0;
+}
+
 static bool _parts_animation_set_cg(struct parts *parts, struct parts_animation *anim,
 		int start_no, int nr_frames, int frame_time,
 		struct cg *(*load_cg)(int no, void *data), void *data)
@@ -1504,8 +1764,12 @@ static bool _parts_animation_set_cg(struct parts *parts, struct parts_animation 
 		cg_free(cg);
 	}
 
-	parts_set_dims(parts, &anim->common, w, h);
+	// The output texture aliases one of these frame handles. Replacing
+	// only the CPU array would orphan every previous GL texture.
+	for (unsigned i = 0; i < anim->nr_frames; i++)
+		gfx_delete_texture(&anim->frames[i]);
 	free(anim->frames);
+	parts_set_dims(parts, &anim->common, w, h);
 	anim->start_no = start_no;
 	anim->frames = frames;
 	anim->nr_frames = nr_frames;
@@ -1594,11 +1858,17 @@ bool PE_SetLoopCGSurfaceArea(int parts_no, int x, int y, int w, int h, int state
 
 static void _parts_set_gauge_cg(struct parts *parts, struct parts_gauge *g, struct cg *cg)
 {
-	gfx_init_texture_with_cg(&g->cg, cg);
-	gfx_init_texture_with_cg(&g->common.texture, cg);
-
-	gfx_init_texture_rgba(&g->common.texture, g->cg.w, g->cg.h, (SDL_Color){0,0,0,255});
-	gfx_copy_with_alpha_map(&g->common.texture, 0, 0, &g->cg, 0, 0, g->cg.w, g->cg.h);
+	// Rate changes modify the output alpha; keep an unmodified source.
+	Texture *textures[] = { &g->cg, &g->common.texture };
+	for (size_t i = 0; i < sizeof(textures) / sizeof(*textures); i++) {
+		Texture *t = textures[i];
+		if (t->handle && t->w == cg->metrics.w && t->h == cg->metrics.h) {
+			gfx_update_texture_with_pixels(t, cg->pixels);
+		} else {
+			gfx_delete_texture(t);
+			gfx_init_texture_with_cg(t, cg);
+		}
+	}
 
 	parts_set_dims(parts, &g->common, g->cg.w, g->cg.h);
 
@@ -1668,7 +1938,7 @@ bool PE_SetVGaugeCG_by_index(int parts_no, int cg_no, int state)
 	return parts_gauge_set_cg_by_index(parts, g, cg_no);
 }
 
-void parts_hgauge_set_rate(struct parts *parts, struct parts_gauge *g, float rate)
+static void parts_hgauge_draw_rate(struct parts *parts, struct parts_gauge *g, float rate)
 {
 	if (!g->common.texture.handle) {
 		WARNING("HGauge texture uninitialized");
@@ -1685,8 +1955,15 @@ void parts_hgauge_set_rate(struct parts *parts, struct parts_gauge *g, float rat
 	g->rate = rate;
 }
 
+void parts_hgauge_set_rate(struct parts *parts, struct parts_gauge *g, float rate)
+{
+	g->numerator = rate * g->denominator;
+	parts_hgauge_draw_rate(parts, g, rate);
+}
+
 void parts_vgauge_set_rate(struct parts *parts, struct parts_gauge *g, float rate)
 {
+	g->numerator = rate * g->denominator;
 	if (!g->common.texture.handle) {
 		WARNING("VGauge texture uninitialized");
 		return;
@@ -1709,13 +1986,52 @@ bool PE_SetHGaugeRate(int parts_no, float numerator, float denominator, int stat
 
 	struct parts *parts = parts_get(parts_no);
 	struct parts_gauge *g = parts_get_hgauge(parts, state);
-	parts_hgauge_set_rate(parts, g, numerator/denominator);
+	g->numerator = numerator;
+	g->denominator = denominator;
+	parts_hgauge_draw_rate(parts, g, numerator/denominator);
 	return true;
+}
+
+float PE_GetHGaugeNumerator(int parts_no, int state)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || !parts_state_valid(--state) || parts->sprites[state].type != PARTS_SPRITE_HGAUGE)
+		return 0;
+	return parts->sprites[state].gauge.numerator;
+}
+
+float PE_GetHGaugeDenominator(int parts_no, int state)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || !parts_state_valid(--state) || parts->sprites[state].type != PARTS_SPRITE_HGAUGE)
+		return 0;
+	return parts->sprites[state].gauge.denominator;
 }
 
 bool PE_SetHGaugeRate_int(int parts_no, int numerator, int denominator, int state)
 {
 	return PE_SetHGaugeRate(parts_no, numerator, denominator, state);
+}
+
+void PE_SetHGaugeReverse(int parts_no, bool enable, int state)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || !parts_state_valid(--state) || (parts->sprites[state].type != PARTS_SPRITE_HGAUGE
+			&& parts->sprites[state].type != PARTS_SPRITE_NONE))
+		return;
+	struct parts_gauge *g = parts_get_hgauge(parts, state);
+	if (g->reverse == enable)
+		return;
+	g->reverse = enable;
+	if (g->common.texture.handle)
+		parts_hgauge_draw_rate(parts, g, g->rate);
+}
+
+bool PE_IsHGaugeReverse(int parts_no, int state)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	return parts && parts_state_valid(--state) && parts->sprites[state].type == PARTS_SPRITE_HGAUGE
+		&& parts->sprites[state].gauge.reverse;
 }
 
 bool PE_SetVGaugeRate(int parts_no, float numerator, float denominator, int state)
@@ -1726,6 +2042,8 @@ bool PE_SetVGaugeRate(int parts_no, float numerator, float denominator, int stat
 	struct parts *parts = parts_get(parts_no);
 	struct parts_gauge *g = parts_get_vgauge(parts, state);
 	parts_vgauge_set_rate(parts, g, (float)numerator/(float)denominator);
+	g->numerator = numerator;
+	g->denominator = denominator;
 	return true;
 }
 
@@ -2113,6 +2431,11 @@ int PE_GetParentPartsNumber(int parts_no)
 	struct parts *parts = parts_try_get(parts_no);
 	if (parts && parts->parent)
 		return parts->parent->no;
+	// v14 layer IDs are virtual roots. Script-side activity pools walk
+	// this chain to discard templates before the layer's sprites vanish.
+	if (parts && parts_multi_controller && AIN_VERSION_GTE(ain, 14, 0) &&
+			parts_no != parts->controller_no)
+		return parts->controller_no;
 	return AIN_VERSION_GTE(ain, 14, 0) ? 0 : -1;
 }
 
@@ -2200,6 +2523,36 @@ void PE_SetPartsMagY(int parts_no, float scale_y)
 float PE_GetPartsMagY(int parts_no)
 {
 	return parts_get(parts_no)->local.scale.y;
+}
+
+void PE_SetComponentReverseTB(int parts_no, bool reverse)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || parts->local.reverse_tb == reverse)
+		return;
+	parts->local.reverse_tb = reverse;
+	parts_component_dirty(parts);
+}
+
+bool PE_IsComponentReverseTB(int parts_no)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	return parts && parts->local.reverse_tb;
+}
+
+void PE_SetComponentReverseLR(int parts_no, bool reverse)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || parts->local.reverse_lr == reverse)
+		return;
+	parts->local.reverse_lr = reverse;
+	parts_component_dirty(parts);
+}
+
+bool PE_IsComponentReverseLR(int parts_no)
+{
+	struct parts *parts = parts_try_get(parts_no);
+	return parts && parts->local.reverse_lr;
 }
 
 void PE_SetPartsRotateX(int parts_no, float rot_x)
@@ -2549,9 +2902,8 @@ int PE_AddController(int controller_id)
 	return no;
 }
 
-// Removes the controller with the specified ID and returns the numbers of its
-// parts in `erase_number_list`. An unknown ID (including -1) uses the active
-// controller.
+// Removes the controller and returns each part's effective delegate index so
+// the script can release its callbacks. Unknown IDs use the active controller.
 void PE_RemoveController(struct page **erase_number_list, int controller_id)
 {
 	int pos = PE_get_controller_index(controller_id);
@@ -2568,7 +2920,7 @@ void PE_RemoveController(struct page **erase_number_list, int controller_id)
 		struct parts *next = TAILQ_NEXT(p, parts_list_entry);
 		if (p->controller_no == ctrl_no) {
 			*erase_number_list = array_pushback(*erase_number_list,
-					(union vm_value){.i = p->delegate_index}, AIN_ARRAY_INT, -1);
+					(union vm_value){.i = PE_GetDelegateIndex(p->no)}, AIN_ARRAY_INT, -1);
 			parts_release(p->no);
 		}
 		p = next;
@@ -2660,11 +3012,90 @@ int PE_GetChild(int parts_no, int child_index)
 	return 0;
 }
 
+// Panel fades use ordinary serialized construction operations. Recover their
+// edge and length from that representation so snapshots need no extra state.
+static int panel_gradation_edge(const struct parts_cp_op *op, int w, int h)
+{
+	if (op->type != PARTS_CP_MUL_AMAP_GRADATION || op->gradation.full_size)
+		return -1;
+	const struct parts_cp_gradation *g = &op->gradation;
+	if (!g->horizontal && !g->x && g->w == w && g->h > 0) {
+		if (!g->y && g->first_a == 0 && g->last_a == 255) return 0;
+		if (g->y == h - g->h && g->first_a == 255 && g->last_a == 0) return 1;
+	}
+	if (g->horizontal && !g->y && g->h == h && g->w > 0) {
+		if (!g->x && g->first_a == 0 && g->last_a == 255) return 2;
+		if (g->x == w - g->w && g->first_a == 255 && g->last_a == 0) return 3;
+	}
+	return -1;
+}
+
+static struct parts_cp_gradation panel_gradation(int edge, int size, int w, int h)
+{
+	return (struct parts_cp_gradation){
+		.x = edge == 3 ? w - size : 0, .y = edge == 1 ? h - size : 0,
+		.w = edge >= 2 ? size : w, .h = edge < 2 ? size : h,
+		.first_a = edge == 1 || edge == 3 ? 255 : 0,
+		.last_a = edge == 1 || edge == 3 ? 0 : 255, .horizontal = edge >= 2
+	};
+}
+
+static void panel_append_gradation(struct parts_construction_process *cp, int edge, int size)
+{
+	if (size <= 0) return;
+	struct parts_cp_op *create = TAILQ_FIRST(&cp->ops);
+	if (!create || create->type != PARTS_CP_CREATE) return;
+	struct parts_cp_op *op = xcalloc(1, sizeof(*op));
+	op->type = PARTS_CP_MUL_AMAP_GRADATION;
+	op->gradation = panel_gradation(edge, size, create->create.w, create->create.h);
+	parts_add_cp_op(cp, op);
+}
+
+static void panel_gradation_sizes(struct parts *parts, int sizes[4])
+{
+	if (parts->sprites[0].type != PARTS_SPRITE_CONSTRUCTION_PROCESS) return;
+	struct parts_construction_process *cp = &parts->sprites[0].cproc;
+	struct parts_cp_op *create = TAILQ_FIRST(&cp->ops), *op;
+	if (!create || create->type != PARTS_CP_CREATE) return;
+	TAILQ_FOREACH(op, &cp->ops, entry) {
+		int edge = panel_gradation_edge(op, create->create.w, create->create.h);
+		if (edge >= 0) sizes[edge] = edge < 2 ? op->gradation.h : op->gradation.w;
+	}
+}
+
 void PE_SetPanelSize(int parts_no, int w, int h)
 {
 	if (w <= 0 || h <= 0)
 		return;
 	struct parts *p = parts_get(parts_no);
+	if (p->sprites[0].type == PARTS_SPRITE_CONSTRUCTION_PROCESS) {
+		struct parts_construction_process *cp = &p->sprites[0].cproc;
+		struct parts_cp_op *create = TAILQ_FIRST(&cp->ops);
+		if (create && create->type == PARTS_CP_CREATE) {
+			int old_w = create->create.w, old_h = create->create.h;
+			struct parts_cp_op *op;
+			TAILQ_FOREACH(op, &cp->ops, entry) {
+				int edge = panel_gradation_edge(op, old_w, old_h);
+				if (edge >= 0) {
+					int size = edge < 2 ? op->gradation.h : op->gradation.w;
+					op->gradation = panel_gradation(edge, size, w, h);
+				}
+				if ((op->type == PARTS_CP_FILL || op->type == PARTS_CP_FILL_ALPHA_COLOR
+						|| op->type == PARTS_CP_FILL_AMAP || op->type == PARTS_CP_FILL_WITH_ALPHA)
+						&& op->fill.x == 0 && op->fill.y == 0
+						&& op->fill.w == old_w && op->fill.h == old_h) {
+					op->fill.w = w;
+					op->fill.h = h;
+				}
+			}
+			// Panel color lives in its full-canvas fill operation.  Keep
+			// that RGBA state when scripts resize a loaded dialog panel.
+			create->create.w = w;
+			create->create.h = h;
+			PE_BuildPartsConstructionProcess(parts_no, 1);
+			return;
+		}
+	}
 	p->sprites[0].common.w = w;
 	p->sprites[0].common.h = h;
 	PE_ClearPartsConstructionProcess(parts_no, 1);
@@ -2675,13 +3106,45 @@ void PE_SetPanelSize(int parts_no, int w, int h)
 void PE_SetPanelColor(int parts_no, int r, int g, int b, int a)
 {
 	struct parts *p = parts_get(parts_no);
+	int sizes[4] = {0};
+	panel_gradation_sizes(p, sizes);
 	int w = p->sprites[0].common.w > 0 ? p->sprites[0].common.w : 1280;
 	int h = p->sprites[0].common.h > 0 ? p->sprites[0].common.h : 720;
 	PE_ClearPartsConstructionProcess(parts_no, 1);
 	PE_AddCreateToPartsConstructionProcess(parts_no, w, h, 1);
 	PE_AddFillWithAlphaToPartsConstructionProcess(parts_no, 0, 0, w, h, r, g, b, a, 1);
+	for (int edge = 0; edge < 4; edge++)
+		panel_append_gradation(&p->sprites[0].cproc, edge, sizes[edge]);
 	PE_BuildPartsConstructionProcess(parts_no, 1);
 }
+
+static void set_panel_gradation(int parts_no, int edge, int size)
+{
+	struct parts *p = parts_get(parts_no);
+	struct parts_construction_process *cp = parts_get_construction_process(p, 0);
+	struct parts_cp_op *create = TAILQ_FIRST(&cp->ops);
+	if (!create || create->type != PARTS_CP_CREATE) {
+		PE_SetPanelSize(parts_no, cp->common.w > 0 ? cp->common.w : 1280,
+				cp->common.h > 0 ? cp->common.h : 720);
+		create = TAILQ_FIRST(&cp->ops);
+	}
+	struct parts_cp_op *op = TAILQ_FIRST(&cp->ops);
+	while (op) {
+		struct parts_cp_op *next = TAILQ_NEXT(op, entry);
+		if (panel_gradation_edge(op, create->create.w, create->create.h) == edge) {
+			TAILQ_REMOVE(&cp->ops, op, entry);
+			parts_cp_op_free(op);
+		}
+		op = next;
+	}
+	panel_append_gradation(cp, edge, max(size, 0));
+	PE_BuildPartsConstructionProcess(parts_no, 1);
+}
+
+void PE_SetPanelAlphaGradationTop(int parts_no, int size) { set_panel_gradation(parts_no, 0, size); }
+void PE_SetPanelAlphaGradationBottom(int parts_no, int size) { set_panel_gradation(parts_no, 1, size); }
+void PE_SetPanelAlphaGradationLeft(int parts_no, int size) { set_panel_gradation(parts_no, 2, size); }
+void PE_SetPanelAlphaGradationRight(int parts_no, int size) { set_panel_gradation(parts_no, 3, size); }
 
 void PE_parts_set_want_save(int parts_no, bool want_save)
 {
@@ -2730,6 +3193,7 @@ bool PE_init_parts_movie(int parts_no, int width, int height, int bg_r, int bg_g
 		return false;
 
 	struct parts *parts = parts_get(parts_no);
+	parts_sprite_reset(&parts->sprites[state], PARTS_SPRITE_MOVIE);
 	struct parts_movie *movie = parts_get_movie(parts, state);
 
 	int sp_no = sact_SP_GetUnuseNum(0);

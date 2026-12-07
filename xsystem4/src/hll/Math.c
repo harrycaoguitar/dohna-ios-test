@@ -136,6 +136,11 @@ static float Math_RandF(void)
 	return (float)(math_genrand() * (1.0 / 4294967296.0));
 }
 
+static float Math_MTRandFInclude1(void)
+{
+	return (float)(math_genrand() * (1.0 / 4294967295.0));
+}
+
 static void shuffle_array(int *a, int len)
 {
 	for (int i = len - 1; i > 0; i--) {
@@ -225,6 +230,7 @@ HLL_LIBRARY(Math,
 	    //HLL_EXPORT(SetRandMode, Math_SetRandMode),
 	    HLL_EXPORT(Rand, Math_Rand),
 	    HLL_EXPORT(RandF, Math_RandF),
+	    HLL_EXPORT(MTRandFInclude1, Math_MTRandFInclude1),
 	    HLL_EXPORT(RandTableInit, Math_RandTableInit),
 	    HLL_EXPORT(RandTable, Math_RandTable),
 	    //HLL_EXPORT(RandTable2Init, Math_RandTable2Init),

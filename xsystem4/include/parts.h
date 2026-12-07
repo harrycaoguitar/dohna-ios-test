@@ -39,6 +39,7 @@ void PE_GetPartsCGName(int parts_no, struct string **cg_name, int state);
 bool PE_SetPartsCGSurfaceArea(int parts_no, int x, int y, int w, int h, int state);
 void PE_GetPartsCGSurfaceArea(int parts_no, int *x, int *y, int *w, int *h, int state);
 int PE_GetPartsCGNumber(int parts_no, int state);
+int PE_GetPartsCGDeform(int parts_no, int state);
 bool PE_SetLoopCG_by_index(int parts_no, int cg_no, int nr_frames, int frame_time, int state);
 bool PE_SetLoopCG(int parts_no, struct string *cg_name, int start_no, int nr_frames,
 		int frame_time, int state);
@@ -47,6 +48,10 @@ bool PE_SetHGaugeCG(int parts_no, struct string *cg_name, int state);
 bool PE_SetHGaugeCG_by_index(int parts_no, int cg_no, int state);
 bool PE_SetHGaugeRate(int parts_no, float numerator, float denominator, int state);
 bool PE_SetHGaugeRate_int(int parts_no, int numerator, int denominator, int state);
+float PE_GetHGaugeNumerator(int parts_no, int state);
+float PE_GetHGaugeDenominator(int parts_no, int state);
+void PE_SetHGaugeReverse(int parts_no, bool enable, int state);
+bool PE_IsHGaugeReverse(int parts_no, int state);
 bool PE_SetHGaugeSurfaceArea(int parts_no, int x, int y, int w, int h, int state);
 bool PE_SetVGaugeCG(int parts_no, struct string *cg_name, int state);
 bool PE_SetVGaugeCG_by_index(int parts_no, int cg_no, int state);
@@ -106,6 +111,10 @@ void PE_SetPartsMagX(int parts_no, float scale_x);
 float PE_GetPartsMagX(int parts_no);
 void PE_SetPartsMagY(int parts_no, float scale_y);
 float PE_GetPartsMagY(int parts_no);
+void PE_SetComponentReverseTB(int parts_no, bool reverse);
+bool PE_IsComponentReverseTB(int parts_no);
+void PE_SetComponentReverseLR(int parts_no, bool reverse);
+bool PE_IsComponentReverseLR(int parts_no);
 void PE_SetPartsRotateX(int parts_no, float rot_x);
 void PE_SetPartsRotateY(int parts_no, float rot_y);
 void PE_SetPartsRotateZ(int parts_no, float rot_z);
@@ -123,6 +132,15 @@ bool PE_SetPartsCGDetectionSize(int parts_no, struct string *cg_name, int state)
 bool PE_Save(struct page **buffer);
 bool PE_SaveWithoutHideParts(struct page **buffer);
 bool PE_Load(struct page **buffer);
+bool PE_SaveBackScene(struct page **buffer);
+bool PE_LoadBackScene(struct page **buffer);
+void PE_ClearBackScene(void);
+void PE_SetWantSaveBackScene(int parts_no, bool enable);
+bool PE_IsWantSaveBackScene(int parts_no);
+void PE_SetFontColorForBackScene(int parts_no, int r, int g, int b, int state);
+void PE_SetMulColorForBackScene(int parts_no, int r, int g, int b);
+void PE_SetAlphaForBackScene(int parts_no, int alpha);
+void PE_SetShowForBackScene(int parts_no, bool show);
 int PE_AddController(int controller_id);
 void PE_RemoveController(struct page **erase_number_list, int controller_id);
 bool PE_CreateParts3DLayerPluginID(int parts_no, int state);
@@ -143,6 +161,10 @@ int PE_GetChildIndex(int parts_no, int child_no);
 int PE_GetChild(int parts_no, int child_index);
 void PE_SetPanelSize(int parts_no, int w, int h);
 void PE_SetPanelColor(int parts_no, int r, int g, int b, int a);
+void PE_SetPanelAlphaGradationTop(int parts_no, int size);
+void PE_SetPanelAlphaGradationBottom(int parts_no, int size);
+void PE_SetPanelAlphaGradationLeft(int parts_no, int size);
+void PE_SetPanelAlphaGradationRight(int parts_no, int size);
 void PE_parts_set_want_save(int parts_no, bool want_save);
 bool PE_save_thumbnail(struct string *filename, int reduction_factor);
 bool PE_save_thumbnail_width(struct string *filename, int width);
@@ -176,14 +198,32 @@ enum parts_cp_command_type {
 	PARTS_CP_CMD_ADD_FILTER = 16,
 	PARTS_CP_CMD_MUL_FILTER = 17,
 	PARTS_CP_CMD_DRAW_LINE = 18,
+	PARTS_CP_CMD_ALPHA_BLEND_TEXT = 23,
+	PARTS_CP_CMD_ONLY_ALPHA_TEXT = 24,
+	PARTS_CP_CMD_MUL_AMAP_GRADATION_HORIZON = 25,
+	PARTS_CP_CMD_MUL_AMAP_GRADATION_VERTICAL = 26,
+	PARTS_CP_CMD_HBLUR_FILTER = 27,
+	PARTS_CP_CMD_VBLUR_FILTER = 28,
+	PARTS_CP_CMD_CG_BLEND = 29,
+	PARTS_CP_CMD_FILL_RECT_WITH_ALPHA = 89,
+	PARTS_CP_CMD_DRAW_CIRCLE_AMAP = 52,
+	PARTS_CP_CMD_FILL_CIRCLE_AMAP = 102,
+	PARTS_CP_CMD_FILL_CIRCLE_AMAP_IN_RECT = 103,
+	PARTS_CP_CMD_FILL_POLYGON_ALPHA_BLEND = 97,
+	PARTS_CP_CMD_FILL_CIRCLE_ALPHA_BLEND = 106,
+	PARTS_CP_CMD_FILL_CIRCLE_ALPHA_BLEND_IN_RECT = 107,
+	PARTS_CP_CMD_FILL_PIE_WITH_ALPHA_IN_RECT = 121,
 };
 
 struct parts_cp_command {
 	enum parts_cp_command_type type;
 	int interp_type;
 	int sx, sy, sw, sh;
-	int dx, dy, dw, dh;
-	int r, g, b, a;
+	int dx, dy, dx2, dy2, dw, dh;
+	int r, g, b, a, r2, g2, b2, a2;
+	int blur, radius_x, radius_y, line_width;
+	bool round_edge, round_corner;
+	int angle, start_angle, sweep_angle;
 	int char_space, line_space;
 	int font_type, font_size;
 	int font_r, font_g, font_b;
@@ -192,6 +232,8 @@ struct parts_cp_command {
 	bool full_size;
 	struct string *text;
 	struct string *cg_name;
+	const int *positions; // Interleaved X/Y values from ArrayPos; consumed synchronously.
+	unsigned nr_positions;
 };
 
 void PE_add_construct_process(int parts_no, int state, const struct parts_cp_command *cmd);
@@ -203,6 +245,8 @@ bool PE_AddFillToPartsConstructionProcess(int parts_no, int x, int y, int w, int
 bool PE_AddFillAlphaColorToPartsConstructionProcess(int parts_no, int x, int y, int w, int h,
 		int r, int g, int b, int a, int state);
 bool PE_AddFillAMapToPartsConstructionProcess(int parts_no, int x, int y, int w, int h, int a, int state);
+bool PE_AddFillGradationHorizonToPartsConstructionProcess(int parts_no, int x, int y, int w, int h,
+		int top_r, int top_g, int top_b, int bottom_r, int bottom_g, int bottom_b, int state);
 bool PE_AddFillWithAlphaToPartsConstructionProcess(int parts_no, int x, int y, int w, int h,
 		int r, int g, int b, int a, int state);
 bool PE_AddDrawRectToPartsConstructionProcess(int parts_no, int x, int y, int w, int h,
@@ -227,11 +271,17 @@ bool PE_SetPartsConstructionSurfaceArea(int parts_no, int x, int y, int w, int h
 
 // input.c
 void PE_UpdateInputState(int passed_time);
+void PE_CancelInput(void);
 void PE_SetPassCursor(int parts_no, bool pass);
 bool PE_GetPartsPassCursor(int parts_no);
 void PE_SetClickable(int parts_no, bool clickable);
 bool PE_GetPartsClickable(int parts_no);
 void PE_SetDrag(int parts_no, bool enable);
+void PE_SetWheelable(int parts_no, bool enable);
+void PE_SetSwipeType(int parts_no, int type);
+int PE_GetSwipeType(int parts_no);
+void PE_StopSwipe(void);
+bool PE_IsWheelable(int parts_no);
 void PE_SetPartsGroupDecideOnCursor(int group_no, bool decide_on_cursor);
 void PE_SetPartsGroupDecideClick(int group_no, bool decide_click);
 void PE_SetOnCursorShowLinkPartsNumber(int parts_no, int link_parts_no);
@@ -319,6 +369,10 @@ void PE_PauseMotion(bool pause);
 // text.c
 bool PE_SetText(int parts_no, struct string *text, int state);
 struct string *PE_GetText(int parts_no, int state);
+void PE_GetPartsTextFontProperty(int parts_no, int *face, int *size,
+		int *r, int *g, int *b, float *bold, int *er, int *eg, int *eb, float *edge, int state);
+int PE_GetTextCharSpace(int parts_no, int state);
+int PE_GetTextLineSpace(int parts_no, int state);
 bool PE_AddPartsText(int parts_no, struct string *text, int state);
 bool PE_SetPartsTextSurfaceArea(int parts_no, int x, int y, int w, int h, int state);
 bool PE_SetFont(int parts_no, int type, int size, int r, int g, int b, float bold_weight, int edge_r, int edge_g, int edge_b, float edge_weight, int state);

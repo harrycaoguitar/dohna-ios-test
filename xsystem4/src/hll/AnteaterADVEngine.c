@@ -32,12 +32,21 @@
  * functions existed as part of StoatSpriteEngine before that.
  */
 
+struct adv_text_run {
+	unsigned line;
+	struct string *text;
+	struct string *window_name;
+};
+
 struct adv_log {
 	unsigned nr_lines;
 	struct string **lines;
 	unsigned nr_voices;
 	int *voices;
 	struct string **voice_names;
+	struct string **voice_filters;
+	unsigned nr_text_runs;
+	struct adv_text_run *text_runs;
 };
 
 static bool enabled = true;
@@ -71,11 +80,17 @@ static void free_log(struct adv_log *log)
 		}
 		free(log->voice_names);
 	}
-	log->nr_lines = 0;
-	log->lines = NULL;
-	log->nr_voices = 0;
-	log->voices = NULL;
-	log->voice_names = NULL;
+	if (log->voice_filters) {
+		for (unsigned i = 0; i < log->nr_voices; i++)
+			free_string(log->voice_filters[i]);
+		free(log->voice_filters);
+	}
+	for (unsigned i = 0; i < log->nr_text_runs; i++) {
+		free_string(log->text_runs[i].text);
+		free_string(log->text_runs[i].window_name);
+	}
+	free(log->text_runs);
+	*log = (struct adv_log){0};
 }
 
 // Ensure there is at least one log allocated
@@ -131,6 +146,7 @@ void ADVLogList_AddNewLine(void)
 void ADVLogList_AddNewPage(void)
 {
 	if (!enabled) return;
+	ensure_log();
 	log_last = (log_last + 1) % LOG_BUFFER_SIZE;
 	if (log_last == log_first) {
 		free_log(&logs[log_first]);
@@ -139,12 +155,38 @@ void ADVLogList_AddNewPage(void)
 	init_log(&logs[log_last]);
 }
 
+static void add_log_voice(int voice_no, struct string *name, struct string *filter)
+{
+	struct adv_log *log = current_log();
+	unsigned count = log->nr_voices;
+	if (!log->voices)
+		log->voices = xcalloc(count + 1, sizeof(*log->voices));
+	else
+		log->voices = xrealloc_array(log->voices, count, count + 1, sizeof(*log->voices));
+	if (!log->voice_names) {
+		log->voice_names = xcalloc(count + 1, sizeof(*log->voice_names));
+		for (unsigned i = 0; i < count; i++)
+			log->voice_names[i] = string_ref(&EMPTY_STRING);
+	} else {
+		log->voice_names = xrealloc_array(log->voice_names, count, count + 1, sizeof(*log->voice_names));
+	}
+	if (!log->voice_filters) {
+		log->voice_filters = xcalloc(count + 1, sizeof(*log->voice_filters));
+		for (unsigned i = 0; i < count; i++)
+			log->voice_filters[i] = string_ref(&EMPTY_STRING);
+	} else {
+		log->voice_filters = xrealloc_array(log->voice_filters, count, count + 1, sizeof(*log->voice_filters));
+	}
+	log->voices[count] = voice_no;
+	log->voice_names[count] = string_ref(name ? name : &EMPTY_STRING);
+	log->voice_filters[count] = string_ref(filter ? filter : &EMPTY_STRING);
+	log->nr_voices++;
+}
+
 void ADVLogList_AddVoice(int voice_no)
 {
 	if (!enabled) return;
-	struct adv_log *log = current_log();
-	log->voices = xrealloc_array(log->voices, log->nr_voices, log->nr_voices+1, sizeof(int));
-	log->voices[log->nr_voices++] = voice_no;
+	add_log_voice(voice_no, NULL, NULL);
 }
 
 void ADVLogList_SetEnable(bool on)
@@ -513,9 +555,7 @@ static void AnteaterADVEngine_ADVLogList_AddText_by_value(struct string *text, i
 static void AnteaterADVEngine_ADVLogList_AddVoice_by_name(struct string *voice)
 {
 	if (!enabled) return;
-	struct adv_log *log = current_log();
-	log->voice_names = xrealloc_array(log->voice_names, log->nr_voices, log->nr_voices+1, sizeof(struct string*));
-	log->voice_names[log->nr_voices++] = string_ref(voice);
+	add_log_voice(0, voice, NULL);
 }
 
 static void AnteaterADVEngine_ADVLogList_GetADVLogVoice_by_name(int log_no, int voice_no, struct string **voice)
@@ -528,6 +568,208 @@ static void AnteaterADVEngine_ADVLogList_GetADVLogVoice_by_name(int log_no, int 
 		free_string(*voice);
 	*voice = string_ref(log->voice_names[voice_no]);
 }
+
+static void AnteaterADVLogList_AddText(struct string *text, struct string *window_name)
+{
+	if (!enabled)
+		return;
+	struct adv_log *log = current_log();
+	ADVLogList_AddText(&text);
+	log->text_runs = xrealloc_array(log->text_runs, log->nr_text_runs,
+		log->nr_text_runs + 1, sizeof(*log->text_runs));
+	log->text_runs[log->nr_text_runs++] = (struct adv_text_run){
+		.line = log->nr_lines - 1,
+		.text = string_ref(text),
+		.window_name = string_ref(window_name)
+	};
+}
+
+static void AnteaterADVLogList_AddVoice(struct string *voice, struct string *filter)
+{
+	if (!enabled)
+		return;
+	add_log_voice(0, voice, filter);
+}
+
+static struct string *AnteaterADVLogList_GetADVLogText(int log_no, int line_no)
+{
+	struct string *text;
+	ADVLogList_GetADVLogText(log_no, line_no, &text);
+	return text;
+}
+
+static struct string *AnteaterADVLogList_GetADVLogVoice(int log_no, int voice_no)
+{
+	struct adv_log *log = log_entry(log_no);
+	if (voice_no < 0 || (unsigned)voice_no >= log->nr_voices)
+		VM_ERROR("Invalid voice number: %d", voice_no);
+	return string_ref(log->voice_names ? log->voice_names[voice_no] : &EMPTY_STRING);
+}
+
+static struct string *AnteaterADVLogList_GetADVLogVoiceFilter(int log_no, int voice_no)
+{
+	struct adv_log *log = log_entry(log_no);
+	if (voice_no < 0 || (unsigned)voice_no >= log->nr_voices)
+		VM_ERROR("Invalid voice number: %d", voice_no);
+	return string_ref(log->voice_filters ? log->voice_filters[voice_no] : &EMPTY_STRING);
+}
+
+static bool advlog_snapshot_array(struct page *data)
+{
+	return data && data->type == ARRAY_PAGE && data->a_type == AIN_ARRAY_INT &&
+		data->array.rank == 1 && data->array.elem_slots <= 1 && data->nr_vars >= 0;
+}
+
+/* Length-prefixed bytes retain GBK/SJIS text and names without interpreting glyphs. */
+static void advlog_write_string(struct iarray_writer *w, struct string *text)
+{
+	if (!text)
+		text = &EMPTY_STRING;
+	iarray_write(w, text->size);
+	for (int i = 0; i < text->size; i++)
+		iarray_write(w, (uint8_t)text->text[i]);
+}
+
+static struct string *advlog_read_string(struct iarray_reader *r)
+{
+	int length = iarray_read(r);
+	if (r->error || length < 0 || (unsigned)length > r->size - r->pos) {
+		r->error = 1;
+		return make_string("", 0);
+	}
+	struct string *text = string_alloc(length);
+	for (int i = 0; i < length; i++) {
+		int byte = iarray_read(r);
+		if (byte < 0 || byte > 255)
+			r->error = 1;
+		text->text[i] = byte;
+	}
+	return text;
+}
+
+static bool AnteaterADVLogList_Save(struct page **data)
+{
+	if (!data || (*data && !advlog_snapshot_array(*data)))
+		return false;
+	ensure_log();
+	struct iarray_writer w;
+	iarray_init_writer(&w, "ADL");
+	iarray_write(&w, 1); // independent library: text windows and voice filters
+	iarray_write(&w, enabled);
+	unsigned count = ADVLogList_GetNumofADVLog();
+	iarray_write(&w, count);
+	for (unsigned i = 0; i < count; i++) {
+		struct adv_log *log = &logs[(log_first + i) % LOG_BUFFER_SIZE];
+		iarray_write(&w, log->nr_lines);
+		for (unsigned j = 0; j < log->nr_lines; j++)
+			advlog_write_string(&w, log->lines[j]);
+		iarray_write(&w, log->nr_voices);
+		for (unsigned j = 0; j < log->nr_voices; j++) {
+			iarray_write(&w, log->voices ? log->voices[j] : 0);
+			advlog_write_string(&w, log->voice_names ? log->voice_names[j] : NULL);
+			advlog_write_string(&w, log->voice_filters ? log->voice_filters[j] : NULL);
+		}
+		iarray_write(&w, log->nr_text_runs);
+		for (unsigned j = 0; j < log->nr_text_runs; j++) {
+			struct adv_text_run *run = &log->text_runs[j];
+			iarray_write(&w, run->line);
+			advlog_write_string(&w, run->text);
+			advlog_write_string(&w, run->window_name);
+		}
+	}
+	iarray_write(&w, 1);
+	struct page *snapshot = iarray_to_page(&w);
+	iarray_free_writer(&w);
+	if (*data) {
+		delete_page_vars(*data);
+		free_page(*data);
+	}
+	*data = snapshot;
+	return true;
+}
+
+static bool AnteaterADVLogList_Load(struct page **data)
+{
+	if (!data || !advlog_snapshot_array(*data))
+		return false;
+	struct iarray_reader r;
+	if (!iarray_init_reader(&r, *data, "ADL") || iarray_read(&r) != 1)
+		return false;
+	int saved_enabled = iarray_read(&r);
+	int count = iarray_read(&r);
+	if (r.error || (saved_enabled != 0 && saved_enabled != 1) || count < 1 ||
+		count > LOG_BUFFER_SIZE || (unsigned)count > (r.size - r.pos) / 4)
+		return false;
+	struct adv_log *restored = xcalloc(LOG_BUFFER_SIZE, sizeof(*restored));
+	for (int i = 0; i < count; i++) {
+		struct adv_log *log = &restored[i];
+		int lines = iarray_read(&r);
+		if (r.error || lines < 1 || (unsigned)lines > r.size - r.pos)
+			goto error;
+		log->lines = xcalloc(lines, sizeof(*log->lines));
+		for (int j = 0; j < lines; j++) {
+			log->lines[j] = advlog_read_string(&r);
+			log->nr_lines++;
+		}
+		int voices = iarray_read(&r);
+		if (r.error || voices < 0 || (unsigned)voices > (r.size - r.pos) / 3)
+			goto error;
+		log->voices = xcalloc(voices, sizeof(*log->voices));
+		log->voice_names = xcalloc(voices, sizeof(*log->voice_names));
+		log->voice_filters = xcalloc(voices, sizeof(*log->voice_filters));
+		for (int j = 0; j < voices; j++) {
+			log->voices[j] = iarray_read(&r);
+			log->voice_names[j] = advlog_read_string(&r);
+			log->voice_filters[j] = advlog_read_string(&r);
+			log->nr_voices++;
+		}
+		int runs = iarray_read(&r);
+		if (r.error || runs < 0 || (unsigned)runs > (r.size - r.pos) / 3)
+			goto error;
+		log->text_runs = xcalloc(runs, sizeof(*log->text_runs));
+		for (int j = 0; j < runs; j++) {
+			int line = iarray_read(&r);
+			if (r.error || line < 0 || line >= lines)
+				goto error;
+			log->text_runs[j].line = line;
+			log->text_runs[j].text = advlog_read_string(&r);
+			log->text_runs[j].window_name = advlog_read_string(&r);
+			log->nr_text_runs++;
+		}
+	}
+	if (iarray_read(&r) != 1 || r.error || r.pos != r.size)
+		goto error;
+	ADVLogList_Clear();
+	logs = restored;
+	log_first = 0;
+	log_last = count - 1;
+	enabled = saved_enabled;
+	return true;
+error:
+	for (int i = 0; i < count; i++)
+		free_log(&restored[i]);
+	free(restored);
+	return false;
+}
+
+HLL_LIBRARY(AnteaterADVLogList,
+	    HLL_EXPORT(_ModuleFini, ADVLogList_Clear),
+	    HLL_EXPORT(Clear, ADVLogList_Clear),
+	    HLL_EXPORT(AddText, AnteaterADVLogList_AddText),
+	    HLL_EXPORT(AddNewLine, ADVLogList_AddNewLine),
+	    HLL_EXPORT(AddNewPage, ADVLogList_AddNewPage),
+	    HLL_EXPORT(AddVoice, AnteaterADVLogList_AddVoice),
+	    HLL_EXPORT(SetEnable, ADVLogList_SetEnable),
+	    HLL_EXPORT(IsEnable, ADVLogList_IsEnable),
+	    HLL_EXPORT(GetNumofADVLog, ADVLogList_GetNumofADVLog),
+	    HLL_EXPORT(GetNumofADVLogText, ADVLogList_GetNumofADVLogText),
+	    HLL_EXPORT(GetADVLogText, AnteaterADVLogList_GetADVLogText),
+	    HLL_EXPORT(GetNumofADVLogVoice, ADVLogList_GetNumofADVLogVoice),
+	    HLL_EXPORT(GetADVLogVoice, AnteaterADVLogList_GetADVLogVoice),
+	    HLL_EXPORT(GetADVLogVoiceFilter, AnteaterADVLogList_GetADVLogVoiceFilter),
+	    HLL_EXPORT(Save, AnteaterADVLogList_Save),
+	    HLL_EXPORT(Load, AnteaterADVLogList_Load)
+	);
 
 HLL_LIBRARY(AnteaterADVEngine,
 	    HLL_EXPORT(_PreLink, AnteaterADVEngine_PreLink),

@@ -84,6 +84,163 @@ static void hm_clear(struct hm_table *t) {
 #include "vm/page.h"
 #include "savedata.h"
 #include "xsystem4.h"
+#include "hll/iarray.h"
+#include "system4/hashtable.h"
+
+#define HM_SNAPSHOT_MAGIC 0x31504d48 /* HMP1 */
+#define HM_SNAPSHOT_VERSION 1
+
+static bool hm_image_page(const struct page *p)
+{
+	return p && p->type == ARRAY_PAGE && p->a_type == AIN_ARRAY_INT &&
+		p->array.rank == 1 && p->array.elem_slots <= 1;
+}
+
+static void hm_destroy_pool(struct hm_table *pool, int capacity)
+{
+	for (int i = 0; i < capacity; i++)
+		hm_clear(&pool[i]);
+	free(pool);
+}
+
+static bool hm_save(int slot)
+{
+	if (!page_index_valid(slot))
+		return false;
+	struct page *old = heap[slot].page;
+	if (old && !hm_image_page(old))
+		return false;
+	// One flag per pool slot preserves released IDs and bounds Load's allocation.
+	size_t words = 6 + (hm_pool_cap ? hm_pool_cap - 1 : 0);
+	int used = 0;
+	for (int i = 1; i < hm_pool_cap; i++) {
+		struct hm_table *t = &hm_pool[i];
+		if (!t->used)
+			continue;
+		used++;
+		words++;
+		for (int j = 0; j < t->count; j++) {
+			size_t len = strlen(t->entries[j].key);
+			if (len > INT_MAX - 2 || words > INT_MAX - len - 2)
+				return false;
+			words += len + 2;
+		}
+	}
+	if (words > INT_MAX)
+		return false;
+	struct iarray_writer out;
+	iarray_init_writer(&out, NULL);
+	iarray_write(&out, HM_SNAPSHOT_MAGIC);
+	iarray_write(&out, HM_SNAPSHOT_VERSION);
+	iarray_write(&out, AIN_STRING);
+	iarray_write(&out, AIN_INT);
+	iarray_write(&out, hm_pool_cap);
+	iarray_write(&out, used);
+	for (int i = 1; i < hm_pool_cap; i++) {
+		struct hm_table *t = &hm_pool[i];
+		iarray_write(&out, t->used);
+		if (!t->used)
+			continue;
+		iarray_write(&out, t->count);
+		for (int j = 0; j < t->count; j++) {
+			const unsigned char *key = (const unsigned char *)t->entries[j].key;
+			iarray_write(&out, strlen(t->entries[j].key));
+			// Preserve the original key bytes without encoding conversion.
+			for (const unsigned char *p = key; *p; p++)
+				iarray_write(&out, *p);
+			iarray_write(&out, t->entries[j].value);
+		}
+	}
+	struct page *image = iarray_to_page(&out);
+	iarray_free_writer(&out);
+	heap_set_page(slot, image);
+	if (old) {
+		delete_page_vars(old);
+		free_page(old);
+	}
+	return true;
+}
+
+static bool hm_load(int slot)
+{
+	if (!page_index_valid(slot) || !hm_image_page(heap[slot].page))
+		return false;
+	const struct page *image = heap[slot].page;
+	if (image->nr_vars < 6 || image->values[0].i != HM_SNAPSHOT_MAGIC ||
+		image->values[1].i != HM_SNAPSHOT_VERSION || image->values[2].i != AIN_STRING ||
+		image->values[3].i != AIN_INT)
+		return false;
+	int capacity = image->values[4].i, expected_used = image->values[5].i;
+	if (capacity < 0 || capacity == 1 || capacity > image->nr_vars - 5 ||
+		expected_used < 0 || expected_used > (capacity ? capacity - 1 : 0))
+		return false;
+	struct hm_table *next = capacity ? calloc(capacity, sizeof(*next)) : NULL;
+	if (capacity && !next)
+		return false;
+	int pos = 6, used = 0;
+	struct hash_table *keys = NULL;
+	for (int id = 1; id < capacity; id++) {
+		if (pos == image->nr_vars)
+			goto invalid;
+		int flag = image->values[pos++].i;
+		if (flag != 0 && flag != 1)
+			goto invalid;
+		if (!flag)
+			continue;
+		if (pos == image->nr_vars)
+			goto invalid;
+		int count = image->values[pos++].i;
+		if (count < 0 || count > (image->nr_vars - pos) / 2)
+			goto invalid;
+		struct hm_table *t = &next[id];
+		t->used = true;
+		t->entries = count ? calloc(count, sizeof(*t->entries)) : NULL;
+		if (count && !t->entries)
+			goto invalid;
+		t->count = t->cap = count;
+		used++;
+		keys = ht_create(64);
+		for (int j = 0; j < count; j++) {
+			if (pos == image->nr_vars)
+				goto invalid;
+			int len = image->values[pos++].i;
+			if (len < 0 || len >= image->nr_vars - pos)
+				goto invalid;
+			char *key = malloc((size_t)len + 1);
+			if (!key)
+				goto invalid;
+			t->entries[j].key = key;
+			for (int k = 0; k < len; k++) {
+				int byte = image->values[pos++].i;
+				if (byte < 1 || byte > 255)
+					goto invalid;
+				key[k] = byte;
+			}
+			key[len] = '\0';
+			void *duplicate;
+			if (_ht_get(keys, key, &duplicate))
+				goto invalid;
+			ht_put(keys, key, (void *)1);
+			t->entries[j].value = image->values[pos++].i;
+		}
+		ht_free(keys);
+		keys = NULL;
+	}
+	if (pos != image->nr_vars || used != expected_used)
+		goto invalid;
+	// Native tables own their keys and scalar values; no VM references are transferred.
+	struct hm_table *old = hm_pool;
+	int old_capacity = hm_pool_cap;
+	hm_pool = next;
+	hm_pool_cap = capacity;
+	hm_destroy_pool(old, old_capacity);
+	return true;
+invalid:
+	if (keys)
+		ht_free(keys);
+	hm_destroy_pool(next, capacity);
+	return false;
+}
 
 #define HLL_MAX_ARGS 64
 
@@ -96,6 +253,23 @@ struct hll_function {
 };
 
 static struct hll_function **libraries = NULL;
+
+static size_t split_character_size(const char *text, const char *end)
+{
+	if (end - text < 2)
+		return 1;
+	uint8_t lead = text[0], trail = text[1];
+	bool lead_byte = use_gbk ? lead >= 0x81 && lead <= 0xfe
+		: (lead >= 0x81 && lead <= 0x9f) || (lead >= 0xe0 && lead <= 0xfc);
+	bool trail_byte = trail >= 0x40 && trail <= (use_gbk ? 0xfe : 0xfc) && trail != 0x7f;
+	return lead_byte && trail_byte ? 2 : 1;
+}
+
+static struct page *split_append(struct page *array, const char *text, size_t length)
+{
+	int slot = heap_alloc_string(make_string(text, length));
+	return array_pushback(array, (union vm_value){ .i = slot }, AIN_ARRAY_STRING, -1);
+}
 
 bool library_exists(int libno)
 {
@@ -374,6 +548,40 @@ static struct page *safe_get_array(int slot)
 }
 
 
+static struct string *string_regex_replace(const struct string *subject,
+		const struct string *pattern, const struct string *replacement)
+{
+	// Match characters, not GBK/SJIS trail bytes that may equal regex syntax.
+	char *text = sjis2utf(subject->text, subject->size);
+	char *regex = sjis2utf(pattern->text, pattern->size);
+	char *replace = sjis2utf(replacement->text, replacement->size);
+	int error;
+	PCRE2_SIZE offset;
+	pcre2_code *code = pcre2_compile((PCRE2_SPTR)regex, PCRE2_ZERO_TERMINATED,
+			PCRE2_UTF | PCRE2_UCP, &error, &offset, NULL);
+	if (!code)
+		VM_ERROR("Invalid String.ReplaceRegex pattern at byte %zu (PCRE2 %d)", (size_t)offset, error);
+	PCRE2_SIZE capacity = max(strlen(text) + 1, 64), length = capacity;
+	uint8_t *out = xmalloc(capacity);
+	int count = pcre2_substitute(code, (PCRE2_SPTR)text, strlen(text), 0,
+			PCRE2_SUBSTITUTE_GLOBAL | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH,
+			NULL, NULL, (PCRE2_SPTR)replace, strlen(replace), out, &length);
+	if (count == PCRE2_ERROR_NOMEMORY) {
+		capacity = length;
+		out = xrealloc(out, capacity);
+		count = pcre2_substitute(code, (PCRE2_SPTR)text, strlen(text), 0,
+				PCRE2_SUBSTITUTE_GLOBAL, NULL, NULL,
+				(PCRE2_SPTR)replace, strlen(replace), out, &length);
+	}
+	if (count < 0)
+		VM_ERROR("String.ReplaceRegex failed (PCRE2 %d)", count);
+	char *encoded = utf2sjis((char *)out, length);
+	struct string *result = make_string(encoded, strlen(encoded));
+	free(encoded); free(out); free(text); free(regex); free(replace);
+	pcre2_code_free(code);
+	return result;
+}
+
 static bool string_regex(const struct string *subject, const struct string *pattern,
 		int result_slot, bool full, bool all)
 {
@@ -428,6 +636,24 @@ static bool string_regex(const struct string *subject, const struct string *patt
 	return found;
 }
 
+static bool callback_argument_needs_retain(int fno, int slot)
+{
+	if (!AIN_VERSION_GTE(ain, 14, 0))
+		return true;
+	// vm_call retains structs and old-style references itself. Wrapped
+	// references borrow their targets; only these value types consume an
+	// array-owned argument without retaining it in function_call.
+	switch (ain->functions[fno].vars[slot].type.data) {
+	case AIN_STRING:
+	case AIN_DELEGATE:
+	case AIN_ARRAY_TYPE:
+	case AIN_ARRAY:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 {
 	struct ain_library *lib = &ain->libraries[libno];
@@ -467,6 +693,10 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 		}
 		if (!strcmp(f->name, "Exit") && f->nr_arguments == 1) {
 			vm_exit(stack_pop().i);
+			return;
+		}
+		if (!strcmp(f->name, "MsgBoxOkCancel") && f->nr_arguments == 1) {
+			vm_hll_msgbox_ok_cancel();
 			return;
 		}
 		if ((!strcmp(f->name, "Error") || !strcmp(f->name, "Output") || !strcmp(f->name, "MsgBox"))
@@ -731,7 +961,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 			if (p && p->type == ARRAY_PAGE && pred_fno > 0 && pred_fno < ain->nr_functions) {
 				for (int i = 0; i + es <= p->nr_vars; i += es) {
 					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT || ta_kind == 2) &&
-					    p->values[i].i > 0 && heap_index_valid(p->values[i].i))
+					    p->values[i].i > 0 && heap_index_valid(p->values[i].i) && callback_argument_needs_retain(pred_fno, 0))
 						heap_ref(p->values[i].i);
 					stack_push(p->values[i]);
 					if (es == 2)
@@ -762,7 +992,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 			union vm_value found = { .i = -1 };
 			if (p && pred_fno > 0 && pred_fno < ain->nr_functions) {
 				for (int i = p->nr_vars - 1; i >= 0; i--) {
-					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
+					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 						heap_ref(p->values[i].i);
 					stack_push(p->values[i]);
 					vm_call(pred_fno, pred_obj);
@@ -795,10 +1025,10 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 						// Comparator is less-than: cmp(a, b) == true iff a < b
 						union vm_value a = is_max ? p->values[best] : p->values[i];
 						union vm_value b = is_max ? p->values[i] : p->values[best];
-						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && a.i > 0)
+						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && a.i > 0 && callback_argument_needs_retain(cmp_fno, 0))
 							heap_ref(a.i);
 						stack_push(a);
-						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && b.i > 0)
+						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && b.i > 0 && callback_argument_needs_retain(cmp_fno, 1))
 							heap_ref(b.i);
 						stack_push(b);
 						vm_call(cmp_fno, cmp_obj);
@@ -844,7 +1074,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 			int all = 1;
 			if (p && pred_fno > 0 && pred_fno < ain->nr_functions) {
 				for (int i = 0; i < p->nr_vars; i++) {
-					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
+					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 						heap_ref(p->values[i].i);
 					stack_push(p->values[i]);
 					vm_call(pred_fno, pred_obj);
@@ -865,7 +1095,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 				union vm_value *tmp = xmalloc(p->nr_vars * sizeof(union vm_value));
 				int kept_cnt = 0;
 				for (int i = 0; i < p->nr_vars; i++) {
-					if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING) && p->values[i].i > 0)
+					if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 						heap_ref(p->values[i].i);
 					stack_push(p->values[i]);
 					vm_call(pred_fno, pred_obj);
@@ -897,7 +1127,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 				if (p && pred_fno > 0 && pred_fno < ain->nr_functions) {
 					int es = (p->array.elem_slots == 2 || (type_arg & 0xFFFF) == 3) ? 2 : 1;
 					for (int i = 0; i + es <= p->nr_vars; i += es) {
-						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
+						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 							heap_ref(p->values[i].i);
 						stack_push(p->values[i]);
 						if (es == 2)
@@ -961,7 +1191,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 						for (int j = begin; j < end; j++) {
 							int i = reverse ? end - 1 - (j - begin) : j;
 							int idx = i * es;
-							if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT || es == 2) && p->values[idx].i > 0)
+							if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT || es == 2) && p->values[idx].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 								heap_ref(p->values[idx].i);
 							for (int k = 0; k < es; k++)
 								stack_push(p->values[idx + k]);
@@ -999,7 +1229,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 					if (stride != ain->functions[pred_fno].nr_args || p->nr_vars % stride)
 						VM_ERROR("Array.Erase predicate has the wrong number of argument slots");
 					for (int i = 0; i < p->nr_vars; i += stride) {
-						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
+						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 							heap_ref(p->values[i].i);
 						for (int j = 0; j < stride; j++)
 							stack_push(p->values[i + j]);
@@ -1043,7 +1273,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 			int cnt = 0;
 			if (p && pred_fno > 0 && pred_fno < ain->nr_functions) {
 				for (int i = 0; i < p->nr_vars; i++) {
-					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
+					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 						heap_ref(p->values[i].i);
 					stack_push(p->values[i]);
 					vm_call(pred_fno, pred_obj);
@@ -1096,7 +1326,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 				if (stride != ain->functions[pred_fno].nr_args)
 					VM_ERROR("Array.Any predicate has the wrong number of argument slots");
 				for (int i = 0; i + stride <= p->nr_vars; i += stride) {
-					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
+					if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 						heap_ref(p->values[i].i);
 					for (int j = 0; j < stride; j++)
 						stack_push(p->values[i + j]);
@@ -1124,10 +1354,15 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 				if (stride > 1) {
 					int count = dim.i * stride;
 					int copied = preserve && old ? min(old->nr_vars, count) : 0;
-					struct page *next = alloc_page(ARRAY_PAGE, AIN_ARRAY_INT, count);
+					if ((type_arg & 0xFFFF) == 3)
+						dt = AIN_ARRAY_STRUCT;
+					struct page *next = alloc_page(ARRAY_PAGE, dt, count);
+					if (old)
+						next->array = old->array;
 					next->array.rank = 1;
 					next->array.struct_type = st;
 					next->array.elem_slots = stride;
+					next->array.struct_refs = dt == AIN_ARRAY_STRUCT;
 					if (copied)
 						memcpy(next->values, old->values, copied * sizeof(*next->values));
 					for (int i = copied; i < count; i += stride) {
@@ -1138,7 +1373,9 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 							next->values[i + stride - 1].i = 1;
 					}
 					if (old) {
-						delete_page_vars(old);
+						// Preserved elements transfer ownership to the new page.
+						for (int i = copied; i < old->nr_vars; i++)
+							variable_fini(old->values[i], variable_type(old, i, NULL, NULL), true);
 						free_page(old);
 					}
 					heap_set_page(slot, next);
@@ -1211,13 +1448,14 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 				struct page *dst = safe_get_array(dst_slot);
 				enum ain_data_type dt = dst ? dst->a_type : src->a_type;
 				int st = dst ? dst->array.struct_type : src->array.struct_type;
-				int es = (src->array.elem_slots > 1) ? src->array.elem_slots : 1;
 				for (int i = 0; i < src->nr_vars; i++) {
-					if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || (es == 2 && (i % 2 == 0))) && src->values[i].i > 0)
+					enum ain_data_type item_type = variable_type(src, i, NULL, NULL);
+					if ((item_type == AIN_STRUCT || item_type == AIN_STRING) && src->values[i].i > 0)
 						heap_ref(src->values[i].i);
 					dst = array_pushback(dst, src->values[i], dt, st);
 				}
-				if (dst && es == 2) dst->array.elem_slots = 2;
+				if (dst)
+					dst->array = src->array;
 				heap_set_page(dst_slot, dst);
 			}
 			return;
@@ -1237,7 +1475,8 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 					np->array.struct_refs = true;
 				for (int i = 0; i < p->nr_vars; i++) {
 					np->values[i] = p->values[i];
-					if ((p->a_type == AIN_ARRAY_STRUCT || p->a_type == AIN_ARRAY_STRING) && p->values[i].i > 0)
+					enum ain_data_type item_type = variable_type(p, i, NULL, NULL);
+					if ((item_type == AIN_STRUCT || item_type == AIN_STRING) && p->values[i].i > 0)
 						heap_ref(p->values[i].i);
 				}
 				heap_set_page(rslot, np);
@@ -1328,6 +1567,12 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 			}
 			return;
 		}
+		if (!strcmp(f->name, "Fill") && f->nr_arguments == 2 && (type_arg & 0xffff) == 1) {
+			union vm_value value = stack_pop();
+			struct page *p = safe_get_array(stack_pop().i);
+			stack_push(array_fill(p, 0, p ? p->nr_vars : 0, value));
+			return;
+		}
 		if (!strcmp(f->name, "Fill") && f->nr_arguments == 4) {
 			union vm_value val = stack_pop();
 			int count = stack_pop().i;
@@ -1359,7 +1604,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 			union vm_value *tmp = (p && p->type == ARRAY_PAGE && p->nr_vars > 0) ? xmalloc(p->nr_vars * sizeof(union vm_value)) : NULL;
 			if (tmp && pred_fno > 0 && pred_fno < ain->nr_functions) {
 				for (int i = 0; i + es <= p->nr_vars; i += es) {
-					if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || es == 2) && p->values[i].i > 0)
+					if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || es == 2) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 						heap_ref(p->values[i].i);
 					stack_push(p->values[i]);
 					if (es == 2)
@@ -1375,6 +1620,8 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 				}
 			}
 			struct page *res = alloc_page(ARRAY_PAGE, dt, count);
+			if (p)
+				res->array = p->array;
 			res->array.struct_type = st;
 			res->array.rank = 1;
 			res->array.elem_slots = es;
@@ -1398,7 +1645,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 				union vm_value *tmp = xmalloc(p->nr_vars * sizeof(union vm_value));
 				int kept_cnt = 0;
 				for (int i = 0; i + es <= p->nr_vars; i += es) {
-					if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || es == 2) && p->values[i].i > 0)
+					if ((dt == AIN_ARRAY_STRUCT || dt == AIN_ARRAY_STRING || es == 2) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 						heap_ref(p->values[i].i);
 					stack_push(p->values[i]);
 					if (es == 2)
@@ -1406,6 +1653,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 					vm_call(pred_fno, pred_obj);
 					if (stack_pop().i) {
 						erased++;
+						variable_fini(p->values[i], variable_type(p, i, NULL, NULL), true);
 					} else {
 						tmp[kept_cnt++] = p->values[i];
 						if (es == 2)
@@ -1413,6 +1661,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 					}
 				}
 				struct page *kept = alloc_page(ARRAY_PAGE, dt, kept_cnt);
+				kept->array = p->array;
 				kept->array.struct_type = st;
 				kept->array.rank = 1;
 				kept->array.elem_slots = es;
@@ -1489,7 +1738,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 					int lo = 0, hi = p->nr_vars;
 					while (lo < hi) {
 						int mid = lo + (hi - lo) / 2;
-						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[mid].i > 0)
+						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[mid].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 							heap_ref(p->values[mid].i);
 						stack_push(p->values[mid]);
 						vm_call(pred_fno, pred_obj);
@@ -1540,7 +1789,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 					int lo = 0, hi = p->nr_vars - 1;
 					while (lo <= hi) {
 						int mid = lo + (hi - lo) / 2;
-						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[mid].i > 0)
+						if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[mid].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 							heap_ref(p->values[mid].i);
 						stack_push(p->values[mid]);
 						vm_call(pred_fno, pred_obj);
@@ -1551,7 +1800,7 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 					}
 					if (res == -1) {
 						for (int i = 0; i < p->nr_vars; i++) {
-							if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0)
+							if ((p->a_type == AIN_ARRAY_STRING || p->a_type == AIN_ARRAY_STRUCT) && p->values[i].i > 0 && callback_argument_needs_retain(pred_fno, 0))
 								heap_ref(p->values[i].i);
 							stack_push(p->values[i]);
 							vm_call(pred_fno, pred_obj);
@@ -1688,6 +1937,11 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 
 	// AIN v14 built-in HashMap HLL
 	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "HashMap")) {
+		if ((!strcmp(f->name, "Save") || !strcmp(f->name, "Load")) && f->nr_arguments == 1) {
+			int slot = stack_pop().i;
+			stack_push(!strcmp(f->name, "Save") ? hm_save(slot) : hm_load(slot));
+			return;
+		}
 		if (!strcmp(f->name, "Create")) {
 			stack_push(hm_create());
 			return;
@@ -1858,6 +2112,28 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 	}
 
 	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "String")) {
+		if (!strcmp(f->name, "ReplaceRegex") && f->nr_arguments == 3) {
+			int replace_slot = stack_pop().i;
+			int regex_slot = stack_pop().i;
+			int self = stack_pop().i;
+			struct string *result = string_regex_replace(heap_get_string(self),
+					heap_get_string(regex_slot), heap_get_string(replace_slot));
+			heap_unref(regex_slot); heap_unref(replace_slot);
+			stack_push(heap_alloc_string(result));
+			return;
+		}
+		if (!strcmp(f->name, "ToLower") && f->nr_arguments == 1) {
+			struct string *source = heap_get_string(stack_pop().i);
+			struct string *result = make_string(source->text, source->size);
+			for (char *p = result->text, *end = p + result->size; p < end;) {
+				size_t width = split_character_size(p, end);
+				if (width == 1 && *p >= 'A' && *p <= 'Z')
+					*p += 'a' - 'A';
+				p += width;
+			}
+			stack_push(heap_alloc_string(result));
+			return;
+		}
 		if (!strcmp(f->name, "LengthByte") && f->nr_arguments == 1) {
 			int sslot = stack_pop().i;
 			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
@@ -2021,26 +2297,40 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 			struct string *s = sslot >= 0 ? heap_get_string(sslot) : NULL;
 			struct string *sep = sepslot >= 0 ? heap_get_string(sepslot) : NULL;
 			const char *seps = (sep && sep->size > 0) ? sep->text : ",";
+			const char *seps_end = seps + ((sep && sep->size > 0) ? sep->size : 1);
+			/* Mode 1 tokenizes operators; mode 2 preserves positional CSV fields. */
+			bool keep_separators = mode == 1;
+			bool keep_empty = mode != 0 && mode != 1;
 			struct page *arr = alloc_page(ARRAY_PAGE, AIN_ARRAY_STRING, 0);
 			arr->array.struct_type = -1;
 			arr->array.rank = 1;
-			if (s && s->size > 0) {
+			if (s) {
 				const char *p = s->text;
 				const char *end = s->text + s->size;
 				const char *tok = p;
-				while (p <= end) {
-					if (p == end || strchr(seps, *p)) {
-						size_t tlen = (size_t)(p - tok);
-						if (tlen > 0 || mode != 0) {
-							int tslot = heap_alloc_slot(VM_STRING);
-							heap[tslot].s = make_string(tok, tlen);
-							union vm_value tv = { .i = tslot };
-							arr = array_pushback(arr, tv, AIN_ARRAY_STRING, -1);
+				while (p < end) {
+					size_t width = split_character_size(p, end);
+					bool separator = false;
+					for (const char *q = seps; q < seps_end;) {
+						size_t sep_width = split_character_size(q, seps_end);
+						if (width == sep_width && !memcmp(p, q, width)) {
+							separator = true;
+							break;
 						}
-						tok = p + 1;
+						q += sep_width;
 					}
-					p++;
+					if (separator) {
+						size_t tlen = (size_t)(p - tok);
+						if (tlen > 0 || keep_empty)
+							arr = split_append(arr, tok, tlen);
+						if (keep_separators)
+							arr = split_append(arr, p, width);
+						tok = p + width;
+					}
+					p += width;
 				}
+				if (end > tok || keep_empty)
+					arr = split_append(arr, tok, end - tok);
 			}
 			if (sepslot >= 0) heap_unref(sepslot);
 			int aslot = heap_alloc_slot(VM_PAGE);
@@ -2261,6 +2551,32 @@ void hll_call(int libno, int fno, int type_arg, int aref_temporary)
 	}
 
 	if (AIN_VERSION_GTE(ain, 11, 0) && !strcmp(lib->name, "Math")) {
+		// System 4.3 overloads share names, unlike the older MinF/MaxF
+		// exports. Dispatching them by name alone calls the integer ABI for
+		// floats, and silently ignores the third argument of ternary forms.
+		bool scalar_extrema = f->return_type.data == AIN_INT || f->return_type.data == AIN_FLOAT;
+		for (int i = 0; scalar_extrema && i < f->nr_arguments; i++)
+			scalar_extrema = f->arguments[i].type.data == f->return_type.data;
+		if ((!strcmp(f->name, "Min") || !strcmp(f->name, "Max")) &&
+				(f->nr_arguments == 2 || f->nr_arguments == 3) && scalar_extrema) {
+			bool minimum = !strcmp(f->name, "Min");
+			if (f->return_type.data == AIN_FLOAT) {
+				float result = stack_pop().f;
+				for (int i = 1; i < f->nr_arguments; i++) {
+					float value = stack_pop().f;
+					result = minimum ? fminf(value, result) : fmaxf(value, result);
+				}
+				stack_push((union vm_value){ .f = result });
+			} else {
+				int32_t result = stack_pop().i;
+				for (int i = 1; i < f->nr_arguments; i++) {
+					int32_t value = stack_pop().i;
+					result = minimum ? min(value, result) : max(value, result);
+				}
+				stack_push(result);
+			}
+			return;
+		}
 		if (!strcmp(f->name, "Floor") && f->nr_arguments == 1) {
 			float v = stack_pop().f;
 			stack_push((int32_t)floorf(v));
@@ -2579,6 +2895,7 @@ extern struct static_library lib_AliceLogo3;
 extern struct static_library lib_AliceLogo4;
 extern struct static_library lib_AliceLogo5;
 extern struct static_library lib_AnteaterADVEngine;
+extern struct static_library lib_AnteaterADVLogList;
 extern struct static_library lib_Array;
 extern struct static_library lib_BanMisc;
 extern struct static_library lib_Bitarray;
@@ -2702,6 +3019,7 @@ static struct static_library *static_libraries[] = {
 	&lib_AliceLogo4,
 	&lib_AliceLogo5,
 	&lib_AnteaterADVEngine,
+	&lib_AnteaterADVLogList,
 	&lib_Array,
 	&lib_BanMisc,
 	&lib_Bitarray,
