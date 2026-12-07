@@ -25,6 +25,63 @@ static void emit(uint8_t *code, size_t *ip, enum opcode op, int nargs, ...)
 	va_end(args);
 }
 
+static void check_delegate_local_and_registration(void)
+{
+	uint8_t code[128]={0};
+	struct ain_type delegate_type={.data=AIN_DELEGATE};
+	struct ain_variable vars[]={
+		{.name="borrowed",.type={.data=AIN_WRAP,.array_type=&delegate_type}},
+		{.name="owned",.type={.data=AIN_WRAP,.array_type=&delegate_type}}};
+	struct ain_function functions[]={
+		{.name="unused",.return_type={.data=AIN_VOID}},
+		{.name="OptionalDelegateMatch",.nr_args=1,.nr_vars=2,.vars=vars,.return_type={.data=AIN_VOID}}};
+	struct ain_struct structure={.name="WeakTarget",.constructor=-1,.destructor=-1};
+	struct ain fixture={.version=14,.minor_version=1,.code=code,.code_size=sizeof(code),
+		.nr_functions=2,.functions=functions,.nr_structures=1,.structures=&structure};
+	ain=&fixture; initialize_instructions(14);heap_init();call_stack_ptr=stack_ptr=0;
+	int callbacks=heap_alloc_page(alloc_page(DELEGATE_PAGE,0,0));
+	size_t ip=0;
+	emit(code,&ip,PUSHLOCALPAGE,0);emit(code,&ip,PUSH,1,1);
+	emit(code,&ip,PUSHLOCALPAGE,0);emit(code,&ip,PUSH,1,0);emit(code,&ip,X_REF,1,1);
+	emit(code,&ip,X_ASSIGN,1,1);emit(code,&ip,SP_INC,0);emit(code,&ip,RETURN,0);
+	functions[1].address=0;
+#ifndef DELEGATE_REGISTRATION_ONLY
+	for(int n=0;n<10000;n++) {
+		stack_push(callbacks);vm_call(1,-1);
+		assert(!stack_ptr && !call_stack_ptr && heap[callbacks].ref==1);
+	}
+	puts("PASS: 10000 optional-delegate early returns release the retained local and preserve the borrowed argument");
+#endif
+	int stable=heap_alloc_page(alloc_page(STRUCT_PAGE,0,0));
+	heap_set_page(callbacks,delegate_append(heap_get_page(callbacks),stable,1));
+	for(int n=0;n<10000;n++) {
+		int transient=heap_alloc_page(alloc_page(STRUCT_PAGE,0,0));
+		heap_set_page(callbacks,delegate_append(heap_get_page(callbacks),transient,1));
+		assert(heap_get_page(callbacks)->nr_vars==6);
+		int obj,fun;assert(delegate_get(heap_get_page(callbacks),0,&obj,&fun) && obj==stable);
+		assert(delegate_get(heap_get_page(callbacks),1,&obj,&fun) && obj==transient);
+		heap_unref(transient);
+	}
+	assert(delegate_numof(heap_get_page(callbacks))==1 && heap[stable].ref==1);
+	puts("PASS: 10000 expired per-frame registrations remain bounded to one live tail and retain stable callback order");
+	// A retained lexical environment whose weak receiver died must also be
+	// released when its trailing registration is replaced.
+	struct ain_variable local={.name="value",.type={.data=AIN_INT}};
+	functions[0].nr_vars=1;functions[0].vars=&local;
+	int receiver=heap_alloc_page(alloc_page(STRUCT_PAGE,0,0));
+	int env=heap_alloc_page(alloc_page(LOCAL_PAGE,0,1));
+	heap_get_page(env)->local.struct_ptr=receiver;
+	heap_get_page(env)->local.receiver_seq=heap_get_seq(receiver);
+	heap_set_page(callbacks,delegate_append(heap_get_page(callbacks),env,1));
+	assert(heap[env].ref==2);heap_unref(env);heap_unref(receiver);
+	int next=heap_alloc_page(alloc_page(STRUCT_PAGE,0,0));
+	heap_set_page(callbacks,delegate_append(heap_get_page(callbacks),next,1));
+	assert(heap[env].ref==0 && heap_get_page(callbacks)->nr_vars==6);
+	heap_unref(next);heap_unref(stable);heap_unref(callbacks);
+	for(size_t n=1;n<heap_size;n++)assert(heap[n].ref==0);
+	puts("PASS: expired captured environments are released; no targets, delegates or temporary references leaked");
+}
+
 static void check_resource_construction(void)
 {
 	uint8_t code[512] = {0};
@@ -501,5 +558,6 @@ int main(int argc, char **argv)
 	assert(stack_ptr == 0 && heap[default_created].ref == 0);
 	puts("PASS: default-constructor NEW transfers its original reference to the owning temporary");
 	check_resource_construction();
+	check_delegate_local_and_registration();
 	return 0;
 }

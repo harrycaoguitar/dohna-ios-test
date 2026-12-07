@@ -309,6 +309,10 @@ void delete_page_vars(struct page *page)
 			if (i >= f->nr_args && dt == AIN_WRAP && inner &&
 					(inner->data == AIN_STRUCT || inner->data == AIN_IFACE || inner->data == AIN_IFACE_WRAP))
 				dt = AIN_REF_STRUCT;
+			// Optional matching retains its extracted delegate with SP_INC.
+			// An early RETURN still owns that local, unlike a borrowed parameter.
+			if (i >= f->nr_args && dt == AIN_WRAP && inner && inner->data == AIN_DELEGATE)
+				dt = AIN_DELEGATE;
 		}
 		if (page->type == STRUCT_PAGE && (dt == AIN_IFACE || dt == AIN_IFACE_WRAP)) {
 			dt = AIN_STRUCT;
@@ -970,6 +974,15 @@ struct page *delegate_append(struct page *dst, int obj, int fun)
 		return delegate_new_from_method(obj, fun);
 	if (dst->type != DELEGATE_PAGE)
 		VM_ERROR("Not a delegate");
+	// Per-frame component wrappers register weak deleted handlers. Discard
+	// expired trailing registrations before growing the list, without shifting
+	// the indexes of surviving callbacks that may currently be executing.
+	while (dst->nr_vars >= 3 && !delegate_target_alive(dst->values + dst->nr_vars - 3)) {
+		union vm_value removed[3];
+		memcpy(removed, dst->values + dst->nr_vars - 3, sizeof(removed));
+		dst->nr_vars -= 3;
+		delegate_release_environment(removed, true);
+	}
 	if (delegate_contains(dst, obj, fun))
 		return dst;
 
