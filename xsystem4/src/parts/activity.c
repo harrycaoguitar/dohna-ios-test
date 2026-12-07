@@ -1736,6 +1736,21 @@ static void pactex_layout_config_sound(struct activity *a, const char *path)
 
 static void pactex_hide_preview_parts(struct activity *a, const char *path)
 {
+	if (pactex_is_resource(path, "Scene/90_System/Tutorial/SceneTutorial")) {
+		// This scene owns separate Previous/Next/Close controls. Configure its
+		// otherwise unconfigured footer bar through the original script's four
+		// empty button slots; hiding the host would also remove the footer bar.
+		for (int i = 0; i < a->nr_parts; i++) {
+			struct parts *part = parts_try_get(a->parts[i].number);
+			if (part && part->raw_component_type == 17 && !part->nr_uc_data &&
+					part->user_component_name && !strcmp(part->user_component_name->text, "Fotter")) {
+				struct string *key = cstr_to_string("Button"), *value = cstr_to_string(",,,");
+				PE_SetUserComponentData(part->no, key, value);
+				free_string(key); free_string(value);
+			}
+		}
+		return;
+	}
 	if (pactex_is_resource(path, "Scene/31_Member/Status/SceneStatus")) {
 		int number = activity_part_number(a, "Params_temp:0");
 		struct parts *part = number > 0 ? parts_try_get(number) : NULL;

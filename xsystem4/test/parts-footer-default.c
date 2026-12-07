@@ -73,6 +73,30 @@ static void check_identity_guards(void)
 	free_string(button_sample);destroy_raw(raw);
 	puts("PASS: exact full resource identity and sample string required; other templates/custom Footer text preserved");
 }
+
+static void check_tutorial_footer_configuration(void)
+{
+	const char *path="Scene/90_System/Tutorial/SceneTutorial";
+	struct activity *a=read_raw_resource(path);int host=0;
+	for(int i=0;i<a->nr_parts;i++) {
+		struct parts *p=parts_try_get(a->parts[i].number);
+		if(p->user_component_name && !strcmp(p->user_component_name->text,"Fotter")) {assert(!host && !p->nr_uc_data);host=p->no;}
+	}
+	assert(host);int prev=activity_part_number(a,"ButtonPrev"),next=activity_part_number(a,"ButtonNext"),close=activity_part_number(a,"ButtonClose");
+	assert(prev && next && close);
+	struct string *key=cstr_to_string("Button");
+	pactex_hide_preview_parts(a,"Other/SceneTutorial");assert(!parts_try_get(host)->nr_uc_data);
+	pactex_hide_preview_parts(a,path);struct string *value=PE_GetUserComponentData(host,key);
+	assert(!strcmp(value->text,",,,") && parts_try_get(host)->local.show);free_string(value);
+	for(int i=0;i<3;i++) {
+		struct string *textkey=cstr_to_string("Text");value=PE_GetUserComponentData((int[]){prev,next,close}[i],textkey);
+		assert(value->size>0 && parts_try_get((int[]){prev,next,close}[i])->local.show);free_string(value);free_string(textkey);
+	}
+	struct string *custom=cstr_to_string("Custom action");PE_SetUserComponentData(host,key,custom);free_string(custom);
+	pactex_hide_preview_parts(a,path);value=PE_GetUserComponentData(host,key);assert(!strcmp(value->text,"Custom action"));free_string(value);free_string(key);
+	destroy_raw(a);
+	puts("PASS: original single-page tutorial gets four empty Footer script slots; bar and separate navigation retained, custom/wrong-path values preserved");
+}
 int main(void)
 {
 	setvbuf(stdout,NULL,_IONBF,0);SDL_SetMainReady();
@@ -127,6 +151,7 @@ int main(void)
 	PE_ClearBackScene();free_page(back);free_page(saved);free(pixels);
 	struct page *erased=NULL;assert(PE_ReleaseActivity(tag,&erased));free_page(erased);free_string(tag);
 	check_identity_guards();
+	check_tutorial_footer_configuration();
 	tag=cstr_to_string("tutorial-regression");path=cstr_to_string("Scene/90_System/Tutorial/SceneTutorial");
 	assert(PE_activity_read_file(tag,path));free_string(path);live=activity_get(tag->text);int footers=0;
 	for(int i=0;i<live->nr_parts;i++){
