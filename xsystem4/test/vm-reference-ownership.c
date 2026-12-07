@@ -82,6 +82,59 @@ static void check_delegate_local_and_registration(void)
 	puts("PASS: expired captured environments are released; no targets, delegates or temporary references leaked");
 }
 
+static void check_optional_member_ownership(void)
+{
+	struct ain_variable timer_member={.name="m_timer",.type={.data=AIN_STRUCT,.struc=0}};
+	struct ain_type task_type={.data=AIN_STRUCT,.struc=1};
+	struct ain_type task_reference={.data=AIN_WRAP,.array_type=&task_type};
+	struct ain_variable option_members[]={
+		{.name="m_task",.type={.data=AIN_OPTION,.array_type=&task_reference}},
+		{.name="tag",.type={.data=AIN_VOID}}};
+	struct ain_struct types[]={
+		{.name="Timer",.constructor=-1,.destructor=-1},
+		{.name="Task",.constructor=-1,.destructor=-1,.nr_members=1,.members=&timer_member},
+		{.name="Motion",.constructor=-1,.destructor=-1,.nr_members=2,.members=option_members}};
+	uint8_t code[6]={X_OP_SET&255,X_OP_SET>>8,2,0,1,0};
+	struct ain fixture={.version=14,.minor_version=1,.nr_structures=3,.structures=types,.code=code,.code_size=6};
+	ain=&fixture;initialize_instructions(14);heap_init();call_stack_ptr=stack_ptr=0;
+	for(int n=0;n<10000;n++) {
+		int task=alloc_struct(1),timer=heap_get_page(task)->values[0].i,owner=alloc_struct(2);
+		assert(heap_get_page(owner)->values[1].i==1);
+		stack_push(owner);stack_push(0);stack_push(task);stack_push(0);instr_ptr=0;
+		execute_instruction(X_OP_SET);assert(stack_pop().i==0 && stack_pop().i==task && !stack_ptr);
+		heap_unref(task);assert(heap[task].ref==1);
+#ifdef OPTION_MEMBER_DESTRUCTION_ONLY
+		heap_unref(owner);assert(!heap[task].ref && !heap[timer].ref);
+#else
+		int clone=vm_copy_page(heap_get_page(owner));
+		assert(heap[task].ref==2 && heap[timer].ref==1);
+		heap_unref(owner);assert(heap[task].ref==1);
+		heap_unref(clone);assert(!heap[task].ref && !heap[timer].ref);
+#endif
+	}
+	puts("PASS: 10000 real Some(task) member assignments, copies and destruction release tasks and their embedded timers exactly once");
+	int task=alloc_struct(1),owner=alloc_struct(2);
+	heap_get_page(owner)->values[0].i=task; // stale payload bits under None do not own it.
+	int clone=vm_copy_page(heap_get_page(owner));assert(heap[task].ref==1);
+	heap_unref(owner);heap_unref(clone);assert(heap[task].ref==1);heap_unref(task);
+	struct ain_type scalar={.data=AIN_INT};option_members[0].type.array_type=&scalar;
+	task=alloc_struct(1);owner=alloc_struct(2);
+	heap_get_page(owner)->values[0].i=task;heap_get_page(owner)->values[1].i=0;
+	clone=vm_copy_page(heap_get_page(owner));heap_unref(owner);heap_unref(clone);
+	assert(heap[task].ref==1);heap_unref(task);
+	// An optional interface has an extra scalar offset before its tag.
+	task_type.data=AIN_IFACE;option_members[0].type.array_type=&task_reference;
+	struct ain_variable interface_members[]={option_members[0],
+		{.name="offset",.type={.data=AIN_VOID}},{.name="tag",.type={.data=AIN_VOID}}};
+	types[2].nr_members=3;types[2].members=interface_members;
+	task=alloc_struct(1);int lookalike=alloc_struct(0);owner=alloc_struct(2);
+	heap_get_page(owner)->values[0].i=task;heap_get_page(owner)->values[1].i=lookalike;heap_get_page(owner)->values[2].i=0;
+	clone=vm_copy_page(heap_get_page(owner));assert(heap[task].ref==2 && heap[lookalike].ref==1);
+	heap_unref(owner);heap_unref(clone);assert(!heap[task].ref && heap[lookalike].ref==1);heap_unref(lookalike);
+	for(size_t n=1;n<heap_size;n++)assert(!heap[n].ref);
+	puts("PASS: None and scalar option payloads do not own heap lookalikes; optional interfaces retain only the object, not the offset/tag");
+}
+
 static void check_resource_construction(void)
 {
 	uint8_t code[512] = {0};
@@ -559,5 +612,6 @@ int main(int argc, char **argv)
 	puts("PASS: default-constructor NEW transfers its original reference to the owning temporary");
 	check_resource_construction();
 	check_delegate_local_and_registration();
+	check_optional_member_ownership();
 	return 0;
 }

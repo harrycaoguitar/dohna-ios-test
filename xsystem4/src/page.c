@@ -255,7 +255,7 @@ void delegate_release_environment(const union vm_value *entry, bool call_dtors)
 	}
 }
 
-static enum ain_data_type local_option_owner(struct page *page, int varno, const struct ain_type *type)
+static enum ain_data_type option_payload_owner(struct page *page, int varno, const struct ain_type *type)
 {
 	const struct ain_type *payload = type->array_type;
 	if (!payload || payload->data != AIN_WRAP || !payload->array_type)
@@ -295,7 +295,7 @@ void delete_page_vars(struct page *page)
 			// An owned optional reference returned into a local still owns
 			// its Some payload after another reference is retained for return.
 			if (i >= f->nr_args && dt == AIN_OPTION)
-				dt = local_option_owner(page, i, &f->vars[i].type);
+				dt = option_payload_owner(page, i, &f->vars[i].type);
 			if (i >= f->nr_args && (dt == AIN_IFACE || dt == AIN_IFACE_WRAP))
 				dt = AIN_REF_STRUCT;
 			// A stored scalar reference has a retained page and a separate
@@ -314,6 +314,8 @@ void delete_page_vars(struct page *page)
 			if (i >= f->nr_args && dt == AIN_WRAP && inner && inner->data == AIN_DELEGATE)
 				dt = AIN_DELEGATE;
 		}
+		if (page->type == STRUCT_PAGE && dt == AIN_OPTION && AIN_VERSION_GTE(ain, 14, 0))
+			dt = option_payload_owner(page, i, &ain->structures[page->index].members[i].type);
 		if (page->type == STRUCT_PAGE && (dt == AIN_IFACE || dt == AIN_IFACE_WRAP)) {
 			dt = AIN_STRUCT;
 		}
@@ -372,6 +374,8 @@ struct page *copy_page(struct page *src)
 	copy_depth++;
 	for (int i = 0; i < src->nr_vars; i++) {
 		enum ain_data_type type = variable_type(src, i, NULL, NULL);
+		if (src->type == STRUCT_PAGE && type == AIN_OPTION && AIN_VERSION_GTE(ain, 14, 0))
+			type = option_payload_owner(src, i, &ain->structures[src->index].members[i].type);
 		// Copy the array, not the identities of its wrapped class instances.
 		if (src->type == ARRAY_PAGE && src->array.struct_refs && type == AIN_STRUCT)
 			type = AIN_REF_STRUCT;
