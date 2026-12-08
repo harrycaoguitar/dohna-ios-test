@@ -1755,6 +1755,17 @@ static void pactex_layout_config_sound(struct activity *a, const char *path)
 
 static void pactex_hide_preview_parts(struct activity *a, const char *path)
 {
+	if (pactex_is_resource(path, "Scene/80_Collection/CGMode/SceneCgModeDetail")) {
+		int number = activity_part_number(a, "\xa3\xc3\xa3\xc7\xb2\xbf\xbc\xfe_000");
+		struct parts *sample = number > 0 ? parts_try_get(number) : NULL;
+		struct parts *host = parts_try_get(activity_part_number(a, "CgParent"));
+		// The script populates CgParent with the selected image strip. The
+		// separate full-screen editor CG sits above it and never changes.
+		if (sample && host && sample->parent == host->parent &&
+				sample->sprites[0].type == PARTS_SPRITE_CG)
+			PE_SetShow(number, false);
+		return;
+	}
 	if (pactex_is_resource(path, "Scene/90_System/Tutorial/SceneTutorial")) {
 		// This scene owns separate Previous/Next/Close controls. Configure its
 		// otherwise unconfigured footer bar through the original script's four

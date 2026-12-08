@@ -175,6 +175,51 @@ static void check_authored_panel_gradation(void)
 	puts("PASS: unmodified original insertion cursors and Logo/Turn lights load authored edge fades and replay identically");
 }
 
+static void check_gallery_preview(void)
+{
+	const char *path = "Scene/80_Collection/CGMode/SceneCgModeDetail";
+	struct activity *a = load_raw(path);
+	char *name = utf2sjis("ＣＧ部件_000", 0);
+	int no = activity_part_number(a, name); free(name);
+	struct parts *sample = parts_try_get(no);
+	int parent = activity_part_number(a, "CgParent");
+	assert(sample && parent && sample->local.show && sample->sprites[0].type == PARTS_SPRITE_CG);
+	// The original script creates its image strip under CgParent. This
+	// unrelated authoring image is a higher sibling, never updated by it.
+	int live = 79500;
+	name = utf2sjis("事件／珀尔诺／公司", 0);
+	struct string *image = cstr_to_string(name); free(name);
+	assert(PE_SetPartsCG(live, image, 0, 1)); free_string(image);
+	PE_SetParentPartsNumber(live, parent); PE_SetPos(live, 0, 0);
+	PE_Update(0, false);
+	SDL_Color *expected = render_pair(parts_try_get(live), NULL);
+	SDL_Color *covered = render_pair(parts_try_get(live), sample);
+	assert(memcmp(expected, covered, 1280 * 720 * 4)); free(covered);
+	pactex_hide_preview_parts(a, "Other/SceneCgModeDetail");
+	assert(sample->local.show);
+	pactex_hide_preview_parts(a, path); PE_Update(0, false);
+	covered = render_pair(parts_try_get(live), sample);
+	bool correct = !sample->local.show && !memcmp(expected, covered, 1280 * 720 * 4);
+	printf("CG detail: fixed preview hidden=%d; selected image unobscured=%d\n", !sample->local.show, correct);
+	free(covered); assert(correct);
+	name = utf2sjis("事件／珀尔诺／公司Ｉ", 0);
+	image = cstr_to_string(name); free(name);
+	assert(PE_SetPartsCG(live, image, 0, 1)); free_string(image); PE_Update(0, false);
+	SDL_Color *next = render_pair(parts_try_get(live), sample);
+	assert(memcmp(expected, next, 1280 * 720 * 4)); free(expected);
+	expected = render_pair(parts_try_get(live), NULL);
+	assert(!memcmp(expected, next, 1280 * 720 * 4)); free(next);
+	struct page *saved = NULL; assert(PE_Save(&saved) && PE_Load(&saved));
+	PE_Update(0, false); sample = parts_try_get(no);
+	assert(sample && !sample->local.show);
+	next = render_pair(parts_try_get(live), sample);
+	assert(!memcmp(expected, next, 1280 * 720 * 4)); free(expected); free(next); free_page(saved);
+	// A script can still deliberately use this addressable part later.
+	PE_SetShow(no, true); PE_Update(0, false); assert(render_ink(sample) > 100);
+	PE_ReleaseParts(live); release(a);
+	puts("PASS: original CG detail preview cannot cover selected/next image; snapshot and explicit runtime show preserved");
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0); SDL_SetMainReady();
@@ -186,6 +231,7 @@ int main(void)
 	use_gbk = true; asset_manager_init();
 	struct ain program = {.version = 14}; ain = &program; heap_init();
 	gfx_init(); gfx_font_init(); SDL_HideWindow(sdl.window); PE_Init();
+	check_gallery_preview();
 	check_authored_panel_gradation();
 	check_status_footer("Scene/31_Member/Status/StatusHomeView");
 	check_status_footer("Scene/32_Worker/Operation/ItemOperation");
