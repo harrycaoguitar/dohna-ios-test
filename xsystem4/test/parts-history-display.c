@@ -125,7 +125,7 @@ static void check_old_version(void)
 {
 	int no=75005;canvas(no,(SDL_Color){1,2,3,4});build(no);
 	struct page *saved=NULL;assert(PE_Save(&saved));saved->values[4].i=19;
-	saved->nr_vars -= (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + (CURRENT_SAVE_VERSION >= 26); // no message-window metadata in v19
+	saved->nr_vars -= (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + 3 * (CURRENT_SAVE_VERSION >= 26); // no message-window metadata in v19
 	struct iarray_reader reader;assert(iarray_init_reader(&reader,saved,"XPE"));
 	assert(iarray_read(&reader)==19 && parts_engine_load(&reader,19,false) && reader.pos==reader.size && !reader.error);
 	free_page(saved);PE_ReleaseParts(no);

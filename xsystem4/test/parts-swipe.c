@@ -172,7 +172,7 @@ int main(int argc, char **argv)
 	assert(PE_LoadBackScene(&back) && parts_back_scene_get(part)->swipe_type == 1);
 	PE_ClearBackScene(); free_page(saved); free_page(back);
 	struct iarray_writer w; iarray_init_writer(&w, "SW0"); save_parts(&w, parts_try_get(part));
-	struct page *legacy = iarray_to_page(&w); legacy->nr_vars--;
+	struct page *legacy = iarray_to_page(&w); legacy->nr_vars -= 1 + 2 * (CURRENT_SAVE_VERSION >= 26);
 	struct iarray_reader r; assert(iarray_init_reader(&r, legacy, "SW0"));
 	load_parts(&r, 23); assert(!r.error && iarray_end(&r) && !PE_GetSwipeType(part));
 	free_page(legacy); iarray_free_writer(&w);

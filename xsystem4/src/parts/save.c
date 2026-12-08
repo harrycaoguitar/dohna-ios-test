@@ -1127,6 +1127,12 @@ static void save_parts(struct iarray_writer *w, struct parts *parts)
 		iarray_write_string(w, mw->key_wait_cg_name);
 		iarray_write_string(w, mw->key_wait_flat_name);
 	}
+	iarray_write_string_or_null(w, parts->user_component_name);
+	iarray_write(w, parts->nr_uc_data);
+	for (int i = 0; i < parts->nr_uc_data; i++) {
+		iarray_write_string(w, parts->uc_keys[i]);
+		iarray_write_string(w, parts->uc_vals[i]);
+	}
 }
 
 static struct parts *load_parts(struct iarray_reader *r, int version)
@@ -1219,6 +1225,18 @@ static struct parts *load_parts(struct iarray_reader *r, int version)
 			mw->key_wait_time < 0 || mw->flat_wait_frame < 0) r->error = 1;
 	}
 
+	if (version >= 26) {
+		struct string *name = iarray_read_string_or_null(r);
+		PE_SetUserComponentName(no, name);
+		if (name) free_string(name);
+		int count = iarray_read(r);
+		if (count < 0 || (unsigned)count > (r->size - r->pos) / 2) r->error = 1;
+		for (int i = 0; !r->error && i < count; i++) {
+			struct string *key = iarray_read_string(r), *value = iarray_read_string(r);
+			if (!r->error) PE_SetUserComponentData(no, key, value);
+			free_string(key); free_string(value);
+		}
+	}
 	parts_list_resort(parts);
 	parts_component_dirty(parts);
 	parts_recalculate_hitbox(parts);

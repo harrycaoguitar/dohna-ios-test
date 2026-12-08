@@ -445,7 +445,7 @@ int main(void)
 	iarray_init_writer(&old_parts, "OLD");
 	save_parts(&old_parts, reloaded);
 	struct page *v11 = iarray_to_page(&old_parts);
-	v11->nr_vars -= 7 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24);
+	v11->nr_vars -= 7 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + 2 * (CURRENT_SAVE_VERSION >= 26);
 	PE_ReleaseParts(restored_no);
 	assert(iarray_init_reader(&reader, v11, "OLD"));
 	load_parts(&reader, 11);

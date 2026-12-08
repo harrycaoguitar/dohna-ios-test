@@ -192,7 +192,7 @@ int main(int argc,char **argv)
 	PE_EndInput();physical_wheel(-1);PE_UpdateInputState(16);assert(wheel_messages(0,0,1)==0);PE_BeginInput();PE_UpdateInputState(16);assert(wheel_messages(0,0,1)==0);
 	struct page *saved=NULL,*backscene=NULL;assert(PE_Save(&saved)&&PE_SaveBackScene(&backscene));flag(9000,false);assert(PE_Load(&saved)&&get_flag(9000));
 	assert(PE_LoadBackScene(&backscene));assert(saved_flag(parts_back_scene_get(9000)));PE_ClearBackScene();free_page(saved);free_page(backscene);
-	struct iarray_writer w;iarray_init_writer(&w,"WH0");save_parts(&w,parts_try_get(9000));struct page *legacy=iarray_to_page(&w);legacy->nr_vars -= 1 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24);
+	struct iarray_writer w;iarray_init_writer(&w,"WH0");save_parts(&w,parts_try_get(9000));struct page *legacy=iarray_to_page(&w);legacy->nr_vars -= 1 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + 2 * (CURRENT_SAVE_VERSION >= 26);
 	PE_ReleaseParts(9000);struct iarray_reader r;assert(iarray_init_reader(&r,legacy,"WH0"));load_parts(&r,18);assert(!r.error&&iarray_end(&r)&&!get_flag(9000));free_page(legacy);iarray_free_writer(&w);
 	flag(-123,true);assert(!get_flag(-123)&&!parts_try_get(-123));PE_ReleaseAllParts();PE_ReleaseMessage();
 	puts("PASS: wheelable targeting obeys hit/visibility/input flags, survives native Save/BackScene and defaults false for v18; scrolling never emits clicks");

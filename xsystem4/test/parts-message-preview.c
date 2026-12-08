@@ -165,7 +165,7 @@ int main(void)
 	}
 	int legacy_no = 79650; PE_SetPanelSize(legacy_no, 4, 4);
 	struct iarray_writer writer; iarray_init_writer(&writer, "MW0"); save_parts(&writer, parts_try_get(legacy_no));
-	struct page *legacy = iarray_to_page(&writer); legacy->nr_vars -= 1 + (CURRENT_SAVE_VERSION >= 24); PE_ReleaseParts(legacy_no);
+	struct page *legacy = iarray_to_page(&writer); legacy->nr_vars -= 1 + (CURRENT_SAVE_VERSION >= 24) + 2 * (CURRENT_SAVE_VERSION >= 26); PE_ReleaseParts(legacy_no);
 	struct iarray_reader reader; assert(iarray_init_reader(&reader, legacy, "MW0"));
 	struct parts *restored = load_parts(&reader, 21); assert(!reader.error && iarray_end(&reader) && !restored->msgwin);
 	PE_ReleaseParts(legacy_no); free_page(legacy); iarray_free_writer(&writer);

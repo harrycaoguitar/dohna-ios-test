@@ -204,7 +204,7 @@ static void check_component(void)
 	iarray_init_writer(&w, "R14");
 	save_parts(&w, parts_try_get(child));
 	struct page *v14 = iarray_to_page(&w);
-	v14->nr_vars -= (CURRENT_SAVE_VERSION >= 19 ? 3 : CURRENT_SAVE_VERSION >= 18 ? 2 : 1) + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24);
+	v14->nr_vars -= (CURRENT_SAVE_VERSION >= 19 ? 3 : CURRENT_SAVE_VERSION >= 18 ? 2 : 1) + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + 2 * (CURRENT_SAVE_VERSION >= 26);
 	PE_ReleaseParts(child);
 	struct iarray_reader r;
 	assert(iarray_init_reader(&r, v14, "R14"));
@@ -258,7 +258,7 @@ static void check_component_lr(void)
 		invoke(REVERSE,child,true,0);
 		struct iarray_writer w; iarray_init_writer(&w,"LR0");
 		save_parts(&w,parts_try_get(child));
-		struct page *legacy=iarray_to_page(&w);legacy->nr_vars -= (CURRENT_SAVE_VERSION >= 19 ? 2 : 1) + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24);
+		struct page *legacy=iarray_to_page(&w);legacy->nr_vars -= (CURRENT_SAVE_VERSION >= 19 ? 2 : 1) + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + 2 * (CURRENT_SAVE_VERSION >= 26);
 		PE_ReleaseParts(child);
 		struct iarray_reader r;assert(iarray_init_reader(&r,legacy,"LR0"));
 		load_parts(&r,version);assert(!r.error && iarray_end(&r));

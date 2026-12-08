@@ -227,6 +227,11 @@ static void check_activity_snapshot(void)
 	assert(PE_activity_read_file(key, path));
 	struct activity *original = activity_get(key->text); assert(original && original->nr_parts);
 	char *first_name = strdup(original->parts[0].name);
+	struct string *component = cstr_to_string("ReplaySnapshotComponent");
+	struct string *property = cstr_to_string("payload");
+	struct string *value = cstr_to_string("restored-value");
+	PE_SetUserComponentName(original->parts[0].number, component);
+	PE_SetUserComponentData(original->parts[0].number, property, value);
 	struct page *saved = NULL; assert(PE_Save(&saved));
 	int count = original->nr_parts, first = original->parts[0].number;
 	struct page *erased = NULL; assert(PE_ReleaseActivity(key, &erased));
@@ -236,11 +241,16 @@ static void check_activity_snapshot(void)
 	assert(restored && restored->nr_parts == count && restored->parts[0].number == first);
 	assert(!strcmp(restored->parts[0].name, first_name));
 	assert(parts_try_get(first));
+	struct string *actual = PE_GetUserComponentName(first);
+	assert(!strcmp(actual->text, component->text)); free_string(actual);
+	actual = PE_GetUserComponentData(first, property);
+	assert(!strcmp(actual->text, value->text)); free_string(actual);
 	// The restored registry owns its strings after the original template is freed.
 	assert(PE_ReleaseActivity(key, &erased)); assert(!activity_get(key->text));
 	assert(PE_Load(&saved)); assert(PE_ReleaseActivity(key, &erased));
 	free_page(erased); free_page(saved); free_string(key); free_string(path);
 	free(first_name);
+	free_string(component); free_string(property); free_string(value);
 	puts("PASS: full snapshot restores released activity registry, exact metadata, part IDs and repeated release/reload");
 }
 
