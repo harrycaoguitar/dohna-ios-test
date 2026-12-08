@@ -216,7 +216,7 @@ static void check_legacy_codec(void)
 	int no=PE_GetFreeNumber();start_hll(no,4,3,(SDL_Color){70,80,90,120});build_hll(no);
 	SDL_Color *reference=gfx_get_pixels(texture(no));struct page *saved=NULL;assert(PE_Save(&saved));
 	// The v13 fixture predates reverse_tb, reverse_lr and wheelable.
-	saved->nr_vars -= 3 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24);
+	saved->nr_vars -= 3 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + (CURRENT_SAVE_VERSION >= 26);
 	saved->values[4].i=13;
 	struct iarray_reader legacy_reader;assert(iarray_init_reader(&legacy_reader,saved,"XPE"));
 	assert(iarray_read(&legacy_reader)==13 && parts_engine_load(&legacy_reader,13,false));

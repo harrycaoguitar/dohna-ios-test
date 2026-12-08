@@ -128,7 +128,7 @@ static void check_old_codec(void)
 	int no=73003;canvas(no,(SDL_Color){10,20,30,40});build(no);
 	struct page *saved=NULL;assert(PE_Save(&saved));
 	// The one-part v16 fixture predates reverse_lr (v18) and wheelable (v19).
-	saved->nr_vars -= 2 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24);
+	saved->nr_vars -= 2 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + (CURRENT_SAVE_VERSION >= 26);
 	saved->values[4].i=16;
 	struct iarray_reader legacy_reader;assert(iarray_init_reader(&legacy_reader,saved,"XPE"));
 	assert(iarray_read(&legacy_reader)==16 && parts_engine_load(&legacy_reader,16,false));

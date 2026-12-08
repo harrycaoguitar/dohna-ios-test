@@ -30,7 +30,7 @@
 #include "parts_internal.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 25
+#define CURRENT_SAVE_VERSION 26
 
 // Old save data can store a layout box as this sprite type.
 #define LEGACY_SPRITE_LAYOUTBOX 12
@@ -1320,6 +1320,7 @@ static bool parts_engine_save(struct page **buffer, bool save_hidden, bool back_
 		ht_free_int(required);
 
 	iarray_write_at(&w, count_pos, count);
+	if (!back_only) parts_activity_save(&w);
 
 	if (*buffer) {
 		delete_page_vars(*buffer);
@@ -1375,6 +1376,7 @@ static bool parts_engine_load(struct iarray_reader *reader, int version, bool ba
 			return false;
 	}
 
+	if (!back_only && version >= 26 && !parts_activity_load(&r)) return false;
 	parts_engine_clean();
 	*reader = r;
 	return !r.error;

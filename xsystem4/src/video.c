@@ -32,6 +32,7 @@
 #include "gfx/private.h"
 #include "gfx/viewport.h"
 #include "icon.h"
+#include "scene.h"
 #include "xsystem4.h"
 
 struct sdl_private sdl;
@@ -72,6 +73,9 @@ static GLuint window_rb;
 #endif
 static GLuint main_surface_fb;
 static struct texture main_surface;
+// Texture dimensions stay in game coordinates; only its GL storage is Retina-sized.
+static int main_pixel_w, main_pixel_h;
+static void main_surface_resize(void);
 static struct texture *view = &main_surface;
 static GLint max_texture_size;
 static SDL_Color clear_color = { 0, 0, 0, 255 };
@@ -323,6 +327,8 @@ Texture *gfx_main_surface(void)
 static void main_surface_init(int w, int h)
 {
 	gfx_delete_texture(&main_surface);
+	if (main_surface_fb) glDeleteFramebuffers(1, &main_surface_fb);
+	main_pixel_w = w; main_pixel_h = h;
 
 	glGenTextures(1, &main_surface.handle);
 	glBindTexture(GL_TEXTURE_2D, main_surface.handle);
@@ -341,6 +347,55 @@ static void main_surface_init(int w, int h)
 	glGenFramebuffers(1, &main_surface_fb);
 	glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, main_surface.handle, 0);
+	main_surface_resize();
+}
+
+// Resize storage without changing script positions, surface dimensions, UVs or
+// touch coordinates. Preserve the completed frame when UIKit resizes at swap.
+static void main_surface_resize(void)
+{
+	int w = sdl.w, h = sdl.h;
+#ifdef __IOS__
+	if (gfx_ios_is_ipad() && sdl.viewport.w > w && sdl.viewport.h > h) {
+		w = sdl.viewport.w; h = sdl.viewport.h;
+		if (w > max_texture_size || h > max_texture_size) {
+			SDL_Rect fit = gfx_fit_viewport(w, h, max_texture_size, max_texture_size);
+			w = fit.w; h = fit.h;
+		}
+	}
+#endif
+	if (!main_surface.handle || w <= 0 || h <= 0 || (w == main_pixel_w && h == main_pixel_h)) return;
+	GLint read_fb, draw_fb, viewport[4];
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+	glGetIntegerv(GL_VIEWPORT, viewport);
+	GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+	glDisable(GL_SCISSOR_TEST);
+	GLuint texture, framebuffer;
+	glGenTextures(1, &texture); glBindTexture(GL_TEXTURE_2D, texture);
+#ifdef USE_GLES
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+#else
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+#endif
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glGenFramebuffers(1, &framebuffer); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+	if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) ERROR("Incomplete Retina framebuffer");
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, main_surface_fb);
+	glBlitFramebuffer(0, 0, main_pixel_w, main_pixel_h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+	GLuint old_fb = main_surface_fb, old_texture = main_surface.handle;
+	main_surface_fb = framebuffer; main_surface.handle = texture; main_pixel_w = w; main_pixel_h = h;
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb == old_fb ? framebuffer : read_fb);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fb == old_fb ? framebuffer : draw_fb);
+	if (draw_fb == old_fb) glViewport(0, 0, w, h);
+	else glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+	if (scissor) glEnable(GL_SCISSOR_TEST);
+	glDeleteFramebuffers(1, &old_fb); glDeleteTextures(1, &old_texture);
+	scene_dirty();
 }
 
 void gfx_set_window_logical_size(int w, int h)
@@ -384,6 +439,7 @@ void gfx_update_screen_scale(void)
 #else
 	sdl.viewport = gfx_fit_viewport_in_rect(sdl.w, sdl.h, bounds);
 #endif
+	main_surface_resize();
 }
 
 void gfx_set_wait_vsync(bool wait)
@@ -479,7 +535,7 @@ void gfx_swap(void)
 #endif
 	SDL_GL_SwapWindow(sdl.window);
 	glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
-	glViewport(0, 0, sdl.w, sdl.h);
+	glViewport(0, 0, main_pixel_w, main_pixel_h);
 
 	gfx_update_frame_rate_counter();
 }
@@ -712,7 +768,18 @@ void gfx_init_texture_blank(struct texture *t, int w, int h)
 void gfx_copy_main_surface(struct texture *dst)
 {
 	init_texture(dst, main_surface.w, main_surface.h);
-	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, main_surface.w, main_surface.h, 0);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, dst->w, dst->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	GLint read_fb, draw_fb;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+	GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST); glDisable(GL_SCISSOR_TEST);
+	GLuint target; glGenFramebuffers(1, &target); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->handle, 0);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, main_surface_fb);
+	glBlitFramebuffer(0, 0, main_pixel_w, main_pixel_h, 0, 0, dst->w, dst->h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fb);
+	if (scissor) glEnable(GL_SCISSOR_TEST);
+	glDeleteFramebuffers(1, &target);
 }
 
 void gfx_delete_texture(struct texture *t)
@@ -728,6 +795,13 @@ GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h
 	glGenFramebuffers(1, &fbo);
 	glBindFramebuffer(target, fbo);
 	glFramebufferTexture2D(target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->handle, 0);
+	if (t == &main_surface) {
+		int right = (int)((int64_t)(x + w) * main_pixel_w / sdl.w);
+		int top = (int)((int64_t)(y + h) * main_pixel_h / sdl.h);
+		x = (int)((int64_t)x * main_pixel_w / sdl.w);
+		y = (int)((int64_t)y * main_pixel_h / sdl.h);
+		w = right - x; h = top - y;
+	}
 	glViewport(x, y, w, h);
 
 	if (glCheckFramebufferStatus(target) != GL_FRAMEBUFFER_COMPLETE)
@@ -739,11 +813,15 @@ void gfx_reset_framebuffer(GLenum target, GLuint fbo)
 {
 	glBindFramebuffer(target, main_surface_fb);
 	glDeleteFramebuffers(1, &fbo);
-	glViewport(0, 0, sdl.w, sdl.h);
+	glViewport(0, 0, main_pixel_w, main_pixel_h);
 }
 
 SDL_Color gfx_get_pixel(Texture *t, int x, int y)
 {
+	if (t == &main_surface) {
+		x = (int)(((int64_t)x * 2 + 1) * main_pixel_w / ((int64_t)t->w * 2));
+		y = (int)(((int64_t)y * 2 + 1) * main_pixel_h / ((int64_t)t->h * 2));
+	}
 	GLuint fbo = gfx_set_framebuffer(GL_READ_FRAMEBUFFER, t, 0, 0, t->w, t->h);
 
 	uint8_t pixel[4];
@@ -761,6 +839,10 @@ SDL_Color gfx_get_pixel(Texture *t, int x, int y)
 
 void *gfx_get_pixels(Texture *t)
 {
+	if (t == &main_surface && (main_pixel_w != t->w || main_pixel_h != t->h)) {
+		Texture logical = {0}; gfx_copy_main_surface(&logical);
+		void *pixels = gfx_get_pixels(&logical); gfx_delete_texture(&logical); return pixels;
+	}
 	GLuint fbo = gfx_set_framebuffer(GL_READ_FRAMEBUFFER, t, 0, 0, t->w, t->h);
 	void *pixels = xmalloc(t->w * t->h * 4);
 	glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);

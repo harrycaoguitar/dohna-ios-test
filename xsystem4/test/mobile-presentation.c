@@ -72,6 +72,13 @@ static void check(const char *name, int w, int h, int left, int top, int right, 
 	SDL_PumpEvents();
 	inset_left = left; inset_top = top; inset_right = right; inset_bottom = bottom;
 	gfx_update_screen_scale();
+	Texture *canvas = gfx_main_surface();
+	gfx_fill(canvas, 0, 0, 1280, 720, 36, 72, 108);
+	gfx_fill(canvas, 0, 0, 32, 32, 255, 0, 0);
+	gfx_fill(canvas, 1248, 0, 32, 32, 0, 255, 0);
+	gfx_fill(canvas, 0, 688, 32, 32, 0, 0, 255);
+	gfx_fill(canvas, 1248, 688, 32, 32, 255, 255, 0);
+	gfx_fill(canvas, 590, 310, 100, 100, 255, 255, 255);
 	gfx_swap();
 	SDL_Rect safe = gfx_ios_safe_area(sdl.window, presented_w, presented_h);
 	SDL_Rect expected = ipad ? gfx_fit_viewport(1280, 720, presented_w, presented_h)
@@ -121,7 +128,20 @@ static void check(const char *name, int w, int h, int left, int top, int right, 
 		assert(!key_is_down(VK_LBUTTON));
 	}
 	GLint viewport[4]; glGetIntegerv(GL_VIEWPORT, viewport);
-	assert(viewport[0] == 0 && viewport[1] == 0 && viewport[2] == 1280 && viewport[3] == 720);
+	int rw = ipad && vp.w > 1280 && vp.h > 720 ? vp.w : 1280;
+	int rh = ipad && vp.w > 1280 && vp.h > 720 ? vp.h : 720;
+	assert(viewport[0] == 0 && viewport[1] == 0 && viewport[2] == rw && viewport[3] == rh);
+	GLint storage_w, storage_h; glBindTexture(GL_TEXTURE_2D, gfx_main_surface()->handle);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &storage_w);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &storage_h);
+	assert(storage_w == rw && storage_h == rh);
+	assert(gfx_main_surface()->w == 1280 && gfx_main_surface()->h == 720);
+	printf("Render storage %dx%d; script canvas remains 1280x720\n", storage_w, storage_h);
+	Texture snapshot = {0}; gfx_copy_main_surface(&snapshot);
+	assert(snapshot.w == 1280 && snapshot.h == 720);
+	SDL_Color corner = gfx_get_pixel(&snapshot, 16, 16); assert(corner.r == 255 && !corner.g);
+	gfx_delete_texture(&snapshot);
+	corner = gfx_get_pixel(gfx_main_surface(), 16, 16); assert(corner.r == 255 && !corner.g);
 	assert(glGetError() == GL_NO_ERROR);
 	puts(ipad ? "PASS: iPad aspect ratio preserved, square stays square, four corners uncropped, six actual touch events map correctly"
 		: "PASS: phone safe-area/aspect ratio preserved, six actual touch events map correctly");
@@ -147,6 +167,11 @@ int main(void)
 	check("iPad wider", 1180, 820, 0, 0, 0, 20, true);
 	check("iPad mini", 1133, 744, 0, 0, 0, 20, true);
 	check("phone portrait transition", 600, 1200, 0, 59, 0, 34, false);
+	check("iPad Retina 2360x1640", 2360, 1640, 0, 0, 0, 20, true);
+	check("iPad Retina 2732x2048", 2732, 2048, 0, 0, 0, 20, true);
+	// Draw into the high-resolution target using logical coordinates.
+	gfx_fill(canvas, 0, 0, 32, 32, 255, 0, 0);
+	check("iPad Retina redraw", 2732, 2048, 0, 0, 0, 20, true);
 	check("iPad restored after phone mode", 1024, 768, 0, 0, 0, 20, true);
 	check("landscape restored", 1200, 600, 44, 0, 0, 21, false);
 	free(presented); presented = NULL;

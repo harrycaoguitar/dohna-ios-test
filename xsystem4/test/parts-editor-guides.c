@@ -220,6 +220,30 @@ static void check_gallery_preview(void)
 	puts("PASS: original CG detail preview cannot cover selected/next image; snapshot and explicit runtime show preserved");
 }
 
+static void check_activity_snapshot(void)
+{
+	struct string *key = cstr_to_string("replay-return-test");
+	struct string *path = cstr_to_string("Scene/00_Component/Common/Header/Header");
+	assert(PE_activity_read_file(key, path));
+	struct activity *original = activity_get(key->text); assert(original && original->nr_parts);
+	char *first_name = strdup(original->parts[0].name);
+	struct page *saved = NULL; assert(PE_Save(&saved));
+	int count = original->nr_parts, first = original->parts[0].number;
+	struct page *erased = NULL; assert(PE_ReleaseActivity(key, &erased));
+	assert(!activity_get(key->text));
+	assert(PE_Load(&saved));
+	struct activity *restored = activity_get(key->text);
+	assert(restored && restored->nr_parts == count && restored->parts[0].number == first);
+	assert(!strcmp(restored->parts[0].name, first_name));
+	assert(parts_try_get(first));
+	// The restored registry owns its strings after the original template is freed.
+	assert(PE_ReleaseActivity(key, &erased)); assert(!activity_get(key->text));
+	assert(PE_Load(&saved)); assert(PE_ReleaseActivity(key, &erased));
+	free_page(erased); free_page(saved); free_string(key); free_string(path);
+	free(first_name);
+	puts("PASS: full snapshot restores released activity registry, exact metadata, part IDs and repeated release/reload");
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0); SDL_SetMainReady();
@@ -231,6 +255,7 @@ int main(void)
 	use_gbk = true; asset_manager_init();
 	struct ain program = {.version = 14}; ain = &program; heap_init();
 	gfx_init(); gfx_font_init(); SDL_HideWindow(sdl.window); PE_Init();
+	check_activity_snapshot();
 	check_gallery_preview();
 	check_authored_panel_gradation();
 	check_status_footer("Scene/31_Member/Status/StatusHomeView");

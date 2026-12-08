@@ -960,4 +960,9 @@ static inline int parts_align_y(int mode, int len)
 	return parts_align_valid(mode) ? parts_align_part((mode - 1) / 3, len) : 0;
 }
 
+struct iarray_writer;
+struct iarray_reader;
+void parts_activity_save(struct iarray_writer *w);
+bool parts_activity_load(struct iarray_reader *r);
+
 #endif /* SYSTEM4_PARTS_INTERNAL_H */

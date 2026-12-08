@@ -31,6 +31,7 @@
 #include "parts.h"
 #include "parts_internal.h"
 #include "vm/page.h"
+#include "../hll/iarray.h"
 
 enum pact_component_type {
 	PACT_COMPONENT_BUTTON = 0,
@@ -100,6 +101,8 @@ struct activity_functions {
 };
 
 struct activity {
+	int nr_owned_strings;
+	struct string **owned_strings;
 	uint8_t *image;  // owns the strings that the other fields point to
 	struct ex *ex;   // owns strings for .pactex activities
 	int nr_parts;
@@ -773,6 +776,9 @@ static bool activity_deserialize(struct activity *a, struct buffer *r)
 
 static void activity_free(struct activity *a)
 {
+	if (!a) return;
+	for (int i = 0; i < a->nr_owned_strings; i++) free_string(a->owned_strings[i]);
+	free(a->owned_strings);
 	for (int i = 0; i < a->nr_parts; i++) {
 		free(a->parts[i].children.values);
 		free(a->parts[i].radio_members.values);
@@ -1625,6 +1631,148 @@ static struct hash_table *activities;
 static struct activity *activity_get(const char *name)
 {
 	return activities ? ht_get(activities, name, NULL) : NULL;
+}
+
+// VM snapshots restore script activity handles. Preserve the native name/number
+// registry too; otherwise a replay destroys the handles of its caller's scene.
+static void activity_write_text(struct iarray_writer *w, const char *text)
+{
+	struct string *s = cstr_to_string(text ? text : "");
+	iarray_write_string(w, s); free_string(s);
+}
+
+static void activity_write_names(struct iarray_writer *w, struct activity_names *names)
+{
+	iarray_write(w, names->count);
+	for (int i = 0; i < names->count; i++) activity_write_text(w, names->values[i]);
+}
+
+static void activity_write_entry(struct ht_slot *slot, void *data)
+{
+	struct iarray_writer *w = data; struct activity *a = slot->value;
+	if (!a) return;
+	activity_write_text(w, slot->key); iarray_write(w, a->nr_parts);
+	for (int i = 0; i < a->nr_parts; i++) {
+		struct activity_part *p = &a->parts[i];
+		activity_write_text(w, p->name); iarray_write(w, p->number);
+		activity_write_names(w, &p->children); activity_write_names(w, &p->radio_members);
+		for (int j = 0; j < PACT_NR_LINKS; j++) {
+			iarray_write(w, !!p->links[j]);
+			if (p->links[j]) activity_write_text(w, p->links[j]);
+		}
+	}
+	iarray_write(w, a->nr_intents);
+	for (int i = 0; i < a->nr_intents; i++) {
+		activity_write_text(w, a->intents[i].name);
+		activity_write_names(w, &a->intents[i].destinations); iarray_write(w, a->intents[i].type);
+	}
+	iarray_write(w, a->nr_functions);
+	for (int i = 0; i < a->nr_functions; i++) {
+		struct activity_functions *f = &a->functions[i];
+		activity_write_text(w, f->name); iarray_write(w, f->nr_states);
+		for (int j = 0; j < f->nr_states; j++) {
+			struct activity_function_state *state = &f->states[j];
+			iarray_write(w, state->state); iarray_write(w, state->nr_pairs);
+			for (int k = 0; k < state->nr_pairs; k++) {
+				activity_write_text(w, state->pairs[k].map_id);
+				activity_write_text(w, state->pairs[k].function);
+			}
+		}
+	}
+	iarray_write(w, a->nr_end_keys);
+	for (int i = 0; i < a->nr_end_keys; i++) iarray_write(w, a->end_keys[i]);
+}
+
+static void activity_count_entry(struct ht_slot *slot, void *data)
+{
+	if (slot->value) (*(int*)data)++;
+}
+
+void parts_activity_save(struct iarray_writer *w)
+{
+	int count = 0; if (activities) ht_foreach(activities, activity_count_entry, &count);
+	iarray_write(w, count); if (activities) ht_foreach(activities, activity_write_entry, w);
+}
+
+static int activity_read_count(struct iarray_reader *r)
+{
+	int count = iarray_read(r);
+	if (count < 0 || (unsigned)count > r->size - r->pos) { r->error = 1; return 0; }
+	return count;
+}
+
+static const char *activity_read_text(struct iarray_reader *r, struct activity *a)
+{
+	struct string *s = iarray_read_string(r);
+	a->owned_strings = xrealloc_array(a->owned_strings, a->nr_owned_strings,
+		a->nr_owned_strings + 1, sizeof(*a->owned_strings));
+	a->owned_strings[a->nr_owned_strings++] = s; return s->text;
+}
+
+static struct activity_names activity_read_names(struct iarray_reader *r, struct activity *a)
+{
+	struct activity_names names = {.count = activity_read_count(r)};
+	names.values = xcalloc(names.count, sizeof(*names.values));
+	for (int i = 0; !r->error && i < names.count; i++) names.values[i] = activity_read_text(r, a);
+	return names;
+}
+
+static void activity_free_registry(struct hash_table *table)
+{
+	if (!table) return;
+	ht_foreach_value(table, (void(*)(void*))activity_free); ht_free(table);
+}
+
+static struct activity *activity_read_entry(struct iarray_reader *r, const char **name)
+{
+	struct activity *a = xcalloc(1, sizeof(*a));
+	*name = activity_read_text(r, a); a->nr_parts = activity_read_count(r);
+	a->parts = xcalloc(a->nr_parts, sizeof(*a->parts));
+	for (int i = 0; !r->error && i < a->nr_parts; i++) {
+		struct activity_part *p = &a->parts[i];
+		p->name = activity_read_text(r, a); p->number = iarray_read(r);
+		if (p->number < 0) r->error = 1;
+		p->children = activity_read_names(r, a); p->radio_members = activity_read_names(r, a);
+		for (int j = 0; !r->error && j < PACT_NR_LINKS; j++) {
+			int exists = iarray_read(r); if (exists != 0 && exists != 1) r->error = 1;
+			if (exists == 1) p->links[j] = activity_read_text(r, a);
+		}
+	}
+	a->nr_intents = activity_read_count(r); a->intents = xcalloc(a->nr_intents, sizeof(*a->intents));
+	for (int i = 0; !r->error && i < a->nr_intents; i++) {
+		a->intents[i].name = activity_read_text(r, a);
+		a->intents[i].destinations = activity_read_names(r, a); a->intents[i].type = iarray_read(r);
+	}
+	a->nr_functions = activity_read_count(r); a->functions = xcalloc(a->nr_functions, sizeof(*a->functions));
+	for (int i = 0; !r->error && i < a->nr_functions; i++) {
+		struct activity_functions *f = &a->functions[i];
+		f->name = activity_read_text(r, a); f->nr_states = activity_read_count(r);
+		f->states = xcalloc(f->nr_states, sizeof(*f->states));
+		for (int j = 0; !r->error && j < f->nr_states; j++) {
+			struct activity_function_state *state = &f->states[j];
+			state->state = iarray_read(r); state->nr_pairs = activity_read_count(r);
+			state->pairs = xcalloc(state->nr_pairs, sizeof(*state->pairs));
+			for (int k = 0; !r->error && k < state->nr_pairs; k++) {
+				state->pairs[k].map_id = activity_read_text(r, a);
+				state->pairs[k].function = activity_read_text(r, a);
+			}
+		}
+	}
+	a->nr_end_keys = activity_read_count(r); a->end_keys = xcalloc(a->nr_end_keys, sizeof(*a->end_keys));
+	for (int i = 0; !r->error && i < a->nr_end_keys; i++) a->end_keys[i] = iarray_read(r);
+	return a;
+}
+
+bool parts_activity_load(struct iarray_reader *r)
+{
+	struct hash_table *restored = ht_create(32); int count = activity_read_count(r);
+	for (int i = 0; !r->error && i < count; i++) {
+		const char *name; struct activity *a = activity_read_entry(r, &name);
+		if (r->error || !*name || ht_get(restored, name, NULL)) { activity_free(a); r->error = 1; break; }
+		ht_put(restored, name, NULL)->value = a;
+	}
+	if (r->error) { activity_free_registry(restored); return false; }
+	activity_free_registry(activities); activities = restored; return true;
 }
 
 // Stores the delegate index of each part in erase_number_list, not the part

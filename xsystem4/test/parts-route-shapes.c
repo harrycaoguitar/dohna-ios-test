@@ -168,7 +168,7 @@ static void check_codec_validation(void)
 	PE_SetComponentReverseTB(no,true);
 	struct page *legacy=NULL;assert(PE_Save(&legacy));
 	// The v15 fixture retains reverse_tb, without reverse_lr or wheelable.
-	legacy->nr_vars -= 2 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24);
+	legacy->nr_vars -= 2 + (CURRENT_SAVE_VERSION >= 22) + (CURRENT_SAVE_VERSION >= 24) + (CURRENT_SAVE_VERSION >= 26);
 	legacy->values[4].i=15;
 	struct iarray_reader legacy_reader;assert(iarray_init_reader(&legacy_reader,legacy,"XPE"));
 	assert(iarray_read(&legacy_reader)==15 && parts_engine_load(&legacy_reader,15,false));
