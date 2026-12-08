@@ -33,14 +33,15 @@ struct SDL_Window;
 SDL_Rect gfx_ios_safe_area(struct SDL_Window *window, int drawable_w, int drawable_h);
 bool gfx_ios_is_ipad(void);
 
-// The fixed-size game canvas fills an iPad without cropping its controls.
-// Phones retain aspect-fit inside the notch/home-indicator safe area.
+// Preserve the authored aspect ratio on every device. iPad uses the complete
+// drawable bounds; phones additionally respect notch/home-indicator insets.
 static inline SDL_Rect gfx_mobile_viewport(int logical_w, int logical_h, int dw, int dh,
 		SDL_Rect safe, bool ipad)
 {
 	if (logical_w <= 0 || logical_h <= 0 || dw <= 0 || dh <= 0)
 		return (SDL_Rect){0};
-	return ipad ? (SDL_Rect){0, 0, dw, dh} : gfx_fit_viewport_in_rect(logical_w, logical_h, safe);
+	return ipad ? gfx_fit_viewport(logical_w, logical_h, dw, dh)
+		: gfx_fit_viewport_in_rect(logical_w, logical_h, safe);
 }
 
 // Convert directly from window points to the logical surface; rounding the
@@ -68,7 +69,14 @@ static inline int gfx_logical_to_window(int logical, int logical_size, int vp_st
 	// arithmetic also keeps the inverse exact on a 1:1 drawable.
 	int64_t numerator = (int64_t)2 * vp_start * logical_size
 		+ ((int64_t)2 * logical + 1) * vp_size;
-	return (int)(numerator * window_size / ((int64_t)2 * logical_size * drawable_size));
+	int point = (int)(numerator * window_size / ((int64_t)2 * logical_size * drawable_size));
+	if (logical >= 0 && logical < logical_size) {
+		int first = ((int64_t)vp_start * window_size + drawable_size - 1) / drawable_size;
+		int last = ((int64_t)(vp_start + vp_size) * window_size + drawable_size - 1) / drawable_size - 1;
+		if (point < first) point = first;
+		if (point > last) point = last;
+	}
+	return point;
 }
 
 #endif

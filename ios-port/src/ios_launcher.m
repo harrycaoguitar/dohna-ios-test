@@ -81,7 +81,7 @@ int SDL_main(int argc, char *argv[]) {
     @autoreleasepool {
         redirectLogsToDocuments();
         printf("[iOS Launcher] Presentation: %s\n", gfx_ios_is_ipad()
-            ? "iPad full-screen stretch (uncropped)" : "phone safe-area aspect fit");
+            ? "iPad native-aspect fit (no distortion or cropping)" : "phone safe-area aspect fit");
 
         // 将存档根目录指向 Documents/，方便在 iPad「文件」App 中直接管理 多娜多娜/SaveData
         NSArray<NSString *> *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);

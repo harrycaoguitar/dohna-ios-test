@@ -74,7 +74,7 @@ static void check(const char *name, int w, int h, int left, int top, int right, 
 	gfx_update_screen_scale();
 	gfx_swap();
 	SDL_Rect safe = gfx_ios_safe_area(sdl.window, presented_w, presented_h);
-	SDL_Rect expected = ipad ? (SDL_Rect){0,0,presented_w,presented_h}
+	SDL_Rect expected = ipad ? gfx_fit_viewport(1280, 720, presented_w, presented_h)
 		: gfx_fit_viewport_in_rect(1280, 720, safe);
 	SDL_Rect vp = sdl.viewport;
 	printf("%s: safe %d,%d %dx%d; actual viewport %d,%d %dx%d; expected %d,%d %dx%d\n",
@@ -104,7 +104,7 @@ static void check(const char *name, int w, int h, int left, int top, int right, 
 	assert(white_right > white_left && white_bottom > white_top);
 	assert(abs((white_right-white_left+1) - (int)(100.0 * vp.w/1280)) <= 2);
 	assert(abs((white_bottom-white_top+1) - (int)(100.0 * vp.h/720)) <= 2);
-	if (!ipad) assert(abs((white_right - white_left) - (white_bottom - white_top)) <= 1);
+	assert(abs((white_right - white_left) - (white_bottom - white_top)) <= 1);
 	SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
 	const int targets[][2] = {{16,16},{1264,16},{16,704},{1264,704},{640,360},{1160,579}};
 	for (unsigned i=0; i<sizeof(targets)/sizeof(*targets); i++) {
@@ -123,7 +123,7 @@ static void check(const char *name, int w, int h, int left, int top, int right, 
 	GLint viewport[4]; glGetIntegerv(GL_VIEWPORT, viewport);
 	assert(viewport[0] == 0 && viewport[1] == 0 && viewport[2] == 1280 && viewport[3] == 720);
 	assert(glGetError() == GL_NO_ERROR);
-	puts(ipad ? "PASS: iPad all pixels filled, four corners uncropped, six actual touch events map correctly"
+	puts(ipad ? "PASS: iPad aspect ratio preserved, square stays square, four corners uncropped, six actual touch events map correctly"
 		: "PASS: phone safe-area/aspect ratio preserved, six actual touch events map correctly");
 }
 

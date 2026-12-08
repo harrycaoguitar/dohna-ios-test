@@ -60,26 +60,28 @@ static void mobile(const char *name, int dw, int dh, int ww, int wh, SDL_Rect sa
 		name, dw, dh, safe.x, safe.y, safe.w, safe.h, vp.x, vp.y, vp.w, vp.h);
 }
 
-static void ipad_fill(int dw, int dh, int ww, int wh)
+static void ipad_aspect(int dw, int dh, int ww, int wh)
 {
 	SDL_Rect safe = {0, 0, dw, dh - 40};
 	SDL_Rect vp = gfx_mobile_viewport(1280, 720, dw, dh, safe, true);
-	assert(vp.x == 0 && vp.y == 0 && vp.w == dw && vp.h == dh);
+	SDL_Rect expected = gfx_fit_viewport(1280, 720, dw, dh);
+	assert(SDL_RectEquals(&vp, &expected));
+	assert(abs(vp.w * 720 - vp.h * 1280) < 1280);
 	int targets[][2] = {{0,0}, {1278,0}, {0,718}, {1278,718}, {640,360},
 		{1160,579}, {580,680}, {164,576}};
 	for (unsigned i = 0; i < sizeof(targets)/sizeof(*targets); i++) {
-		int wx = gfx_logical_to_window(targets[i][0], 1280, 0, dw, dw, ww);
-		int wy = gfx_logical_to_window(targets[i][1], 720, 0, dh, dh, wh);
+		int wx = gfx_logical_to_window(targets[i][0], 1280, vp.x, vp.w, dw, ww);
+		int wy = gfx_logical_to_window(targets[i][1], 720, vp.y, vp.h, dh, wh);
 		int x, y;
 		assert(gfx_window_to_logical(vp, dw, dh, ww, wh, 1280, 720, wx, wy, &x, &y));
 		assert(abs(x-targets[i][0]) <= 2 && abs(y-targets[i][1]) <= 2);
 	}
 	int x, y;
-	assert(gfx_window_to_logical(vp, dw, dh, ww, wh, 1280, 720, ww/2, 0, &x, &y));
-	assert(y == 0);
-	assert(gfx_window_to_logical(vp, dw, dh, ww, wh, 1280, 720, ww/2, wh-1, &x, &y));
-	assert(y >= 717 && y < 720);
-	printf("iPad fill %dx%d drawable/%dx%d points: no bars, 8 touch mappings PASS\n",dw,dh,ww,wh);
+	if (vp.y > 0) {
+		assert(!gfx_window_to_logical(vp, dw, dh, ww, wh, 1280, 720, ww/2, 0, &x, &y));
+		assert(!gfx_window_to_logical(vp, dw, dh, ww, wh, 1280, 720, ww/2, wh-1, &x, &y));
+	}
+	printf("iPad aspect %dx%d drawable/%dx%d points: no distortion/cropping, 8 touch mappings PASS\n",dw,dh,ww,wh);
 }
 
 int main(void)
@@ -103,11 +105,11 @@ int main(void)
 	mobile("narrow tablet window", 1024, 1536, 512, 768, (SDL_Rect){0,0,1024,1496});
 	mobile("ultrawide phone", 3200, 1440, 1600, 720, (SDL_Rect){100,0,3000,1380});
 	mobile("fractional display scale", 2501, 1163, 834, 388, (SDL_Rect){173,0,2156,1100});
-	ipad_fill(2732, 2048, 1366, 1024);
-	ipad_fill(2360, 1640, 1180, 820);
-	ipad_fill(2266, 1488, 1133, 744);
-	ipad_fill(2048, 1536, 1024, 768);
-	ipad_fill(2048, 2732, 1024, 1366);
+	ipad_aspect(2732, 2048, 1366, 1024);
+	ipad_aspect(2360, 1640, 1180, 820);
+	ipad_aspect(2266, 1488, 1133, 744);
+	ipad_aspect(2048, 1536, 1024, 768);
+	ipad_aspect(2048, 2732, 1024, 1366);
 	SDL_Rect phone_safe = {177,0,2202,1116};
 	SDL_Rect phone = gfx_mobile_viewport(1280,720,2556,1179,phone_safe,false);
 	SDL_Rect fitted_phone = gfx_fit_viewport_in_rect(1280,720,phone_safe);

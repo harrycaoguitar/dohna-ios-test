@@ -26,6 +26,7 @@
 #include "system4/ain.h"
 #include "system4/buffer.h"
 #include "system4/file.h"
+#include "system4/little_endian.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 
@@ -1378,6 +1379,232 @@ static void sg_apply(struct sg_graph *g, const struct page *roots)
 	free(old);
 }
 
+/* Original System4 SerializeStruct v9 uses the GD container and schema names.
+ * Decode into the existing detached graph, so a bad import never mutates live
+ * objects and the same identity-preserving application path is used. */
+static bool original9_string(struct buffer *r, char **out)
+{
+    const char *s = buffer_strdata(r);
+    const char *end = memchr(s, 0, buffer_remaining(r));
+    if (!end) return false;
+    *out = xstrdup(s); buffer_skip(r, end - s + 1); return true;
+}
+
+static bool original9_count(struct buffer *r, int *value, int width)
+{
+    return struct_save_read_int(r, value) && *value >= 0
+        && (size_t)*value <= buffer_remaining(r) / width;
+}
+
+static bool original9_type(struct buffer *r, enum ain_data_type *type)
+{
+    int first, second;
+    if (!struct_save_read_int(r, &first) || !struct_save_read_int(r, &second) || first != second)
+        return false;
+    *type = first; return true;
+}
+
+static bool original9_parse(uint8_t *data, size_t len, struct gsave *s)
+{
+    struct buffer r; buffer_init(&r, data, len);
+    int header, end, trailing, offsets[5], counts[5];
+    if (!original9_string(&r, &s->key) || strcmp(s->key, "serialize_struct")
+        || !struct_save_read_int(&r, &s->uk1) || s->uk1 != 1000
+        || !struct_save_read_int(&r, &s->version) || s->version != 9
+        || !struct_save_read_int(&r, &header) || header != 64
+        || !struct_save_read_int(&r, &s->nr_ain_globals) || s->nr_ain_globals < 1) return false;
+    for (int i = 0; i < 5; i++) {
+        if (!struct_save_read_int(&r, &offsets[i]) || !struct_save_read_int(&r, &counts[i])
+            || offsets[i] < 0 || (size_t)offsets[i] > len || counts[i] < 0
+            || (size_t)counts[i] > len / 4 || (i && offsets[i] < offsets[i-1])) return false;
+    }
+    if (!struct_save_read_int(&r, &end) || end != len || !struct_save_read_int(&r, &trailing)
+        || trailing || !original9_string(&r, &s->group) || strcmp(s->group, s->key)
+        || r.index != offsets[0]) return false;
+    s->nr_records=counts[0]; s->nr_globals=counts[1]; s->nr_strings=counts[2];
+    s->nr_arrays=counts[3]; s->nr_keyvals=counts[4];
+    if (s->nr_ain_globals > s->nr_globals) return false;
+    s->records=xcalloc(s->nr_records,sizeof(*s->records));
+    r.size=offsets[1];
+    for (int i=0;i<s->nr_records;i++) {
+        struct gsave_record *p=&s->records[i];
+        if (!struct_save_read_int(&r,&p->struct_index) || p->struct_index < -1
+            || !original9_count(&r,&p->nr_indices,4)) return false;
+        p->indices=xcalloc(p->nr_indices,sizeof(*p->indices));
+        for(int j=0;j<p->nr_indices;j++)
+            if(!struct_save_read_int(&r,&p->indices[j]) || p->indices[j]<0
+                || p->indices[j]>=(p->struct_index<0?s->nr_globals:s->nr_keyvals)) return false;
+    }
+    if(r.index!=r.size) return false;
+    r.size=offsets[2];s->globals=xcalloc(s->nr_globals,sizeof(*s->globals));
+    for(int i=0;i<s->nr_globals;i++)
+        if(!original9_type(&r,&s->globals[i].type) || !struct_save_read_int(&r,&s->globals[i].value)
+            || !original9_string(&r,&s->globals[i].name)
+            || !struct_save_read_int(&r,&s->globals[i].unknown)) return false;
+    if(r.index!=r.size) return false;
+    r.size=offsets[3];s->strings=xcalloc(s->nr_strings,sizeof(*s->strings));
+    for(int i=0;i<s->nr_strings;i++){
+        char *v=NULL;if(!original9_string(&r,&v))return false;
+        s->strings[i]=cstr_to_string(v);free(v);
+    }
+    if(r.index!=r.size) return false;
+    r.size=offsets[4];s->arrays=xcalloc(s->nr_arrays,sizeof(*s->arrays));
+    for(int i=0;i<s->nr_arrays;i++){
+        struct gsave_array *a=&s->arrays[i];
+        if(!struct_save_read_int(&r,&a->rank) || (a->rank!=-1 && a->rank!=1))return false;
+        if(a->rank==1){
+            a->dimensions=xcalloc(1,sizeof(*a->dimensions));
+            if(!original9_count(&r,&a->dimensions[0],4))return false;
+        }
+        if(!struct_save_read_int(&r,&a->nr_flat_arrays) || a->nr_flat_arrays!=(a->rank==1))return false;
+        a->flat_arrays=xcalloc(a->nr_flat_arrays,sizeof(*a->flat_arrays));
+        for(int j=0;j<a->nr_flat_arrays;j++){
+            struct gsave_flat_array *f=&a->flat_arrays[j];
+            if(!original9_count(&r,&f->nr_values,4) || f->nr_values!=a->dimensions[0]
+                || !struct_save_read_int(&r,(int*)&f->type))return false;
+            f->values=xcalloc(f->nr_values,sizeof(*f->values));
+            for(int k=0;k<f->nr_values;k++){
+                f->values[k].type=f->type;
+                if(!struct_save_read_int(&r,&f->values[k].value))return false;
+            }
+        }
+    }
+    if(r.index!=r.size) return false;
+    r.size=len;s->keyvals=xcalloc(s->nr_keyvals,sizeof(*s->keyvals));
+    for(int i=0;i<s->nr_keyvals;i++)
+        if(!struct_save_read_int(&r,&s->keyvals[i].value))return false;
+    if(!original9_count(&r,&s->nr_struct_defs,5))return false;
+    s->struct_defs=xcalloc(s->nr_struct_defs,sizeof(*s->struct_defs));
+    for(int i=0;i<s->nr_struct_defs;i++){
+        struct gsave_struct_def *d=&s->struct_defs[i];
+        if(!original9_string(&r,&d->name) || !original9_count(&r,&d->nr_fields,9))return false;
+        d->fields=xcalloc(d->nr_fields,sizeof(*d->fields));
+        for(int j=0;j<d->nr_fields;j++)
+            if(!original9_type(&r,&d->fields[j].type) || !original9_string(&r,&d->fields[j].name))return false;
+    }
+    return !buffer_remaining(&r);
+}
+
+struct original9_import { struct gsave *save; struct sg_graph *graph; int *records, *arrays, *strings; };
+
+static int original9_node(struct sg_graph *g, int kind, struct page *p)
+{
+    if(g->count>=STRUCT_SAVE_MAX/16)return -1;
+    if(g->count==g->capacity){
+        g->capacity=g->capacity?g->capacity*2:64;
+        g->nodes=xrealloc(g->nodes,g->capacity*sizeof(*g->nodes));
+    }
+    int id=g->count++;g->nodes[id]=(struct sg_node){.kind=kind,.page=p};
+    if(p)g->nodes[id].tags=xcalloc(p->nr_vars,1);
+    return id;
+}
+
+static bool original9_value(struct original9_import *c, const struct ain_type *decl, int value, int live, int *out, int depth)
+{
+    const struct ain_type *t=sg_unwrap(decl);
+    struct gsave *s=c->save;struct sg_graph *g=c->graph;
+    if(!t || depth>64)return false;
+    if(struct_save_scalar(t->data) || t->data==AIN_FUNC_TYPE){*out=value;return true;}
+    if(t->data==AIN_STRING){
+        if(value==GSAVE7_EMPTY_STRING){
+            int id=original9_node(g,SG_STRING,NULL);if(id<0)return false;
+            g->nodes[id].string=string_ref(&EMPTY_STRING);*out=id;return true;
+        }
+        if(value<0 || value>=s->nr_strings)return false;
+        if(c->strings[value]<0){
+            int id=original9_node(g,SG_STRING,NULL);if(id<0)return false;
+            g->nodes[id].string=string_ref(s->strings[value]);c->strings[value]=id;
+        }
+        *out=c->strings[value];return true;
+    }
+    if(t->data==AIN_STRUCT){
+        if(value==-1){*out=-1;return true;}
+        if(value<0 || value>=s->nr_records)return false;
+        struct gsave_record *r=&s->records[value];
+        if(r->struct_index<0 || r->struct_index>=s->nr_struct_defs || t->struc<0 || t->struc>=ain->nr_structures)return false;
+        struct gsave_struct_def *d=&s->struct_defs[r->struct_index];
+        struct ain_struct *st=&ain->structures[t->struc];
+        if(strcmp(d->name,st->name) || r->nr_indices!=d->nr_fields || d->nr_fields!=st->nr_members)return false;
+        if(c->records[value]>=0){*out=c->records[value];return g->nodes[*out].page->index==t->struc;}
+        struct page *p=alloc_page(STRUCT_PAGE,t->struc,st->nr_members);
+        int id=original9_node(g,SG_STRUCT,p);if(id<0){free_page(p);return false;}
+        c->records[value]=id;
+        struct page *template=page_index_valid(live)?heap_get_page(live):NULL;
+        if(template && (template->type!=STRUCT_PAGE || template->index!=t->struc))template=NULL;
+        for(int i=0;i<d->nr_fields;i++){
+            int member=struct_member_index(st,d->fields[i].name);
+            if(member!=i || st->members[member].type.data!=d->fields[i].type)return false;
+            int old=template?template->values[member].i:-1;
+            if(!strcmp(d->fields[i].name,"<vtable>")){
+                if(!template || !page_index_valid(old))return false;
+                int begin=g->count, node=sg_add(g,old);if(node<0)return false;
+                for(int j=begin;j<g->count;j++)if(g->nodes[j].page){
+                    struct sg_context context={g,j};
+                    if(!sg_walk(heap_get_page(g->nodes[j].slot),sg_capture_value,&context))return false;
+                }
+                p->values[member].i=node;
+            }else if(!original9_value(c,&st->members[member].type,s->keyvals[r->indices[i]].value,old,&p->values[member].i,depth+1))return false;
+        }
+        if(!sg_walk(p,sg_live_tags,g->nodes[id].tags))return false;
+        *out=id;return true;
+    }
+    if(t->data!=AIN_ARRAY || value<0 || value>=s->nr_arrays)return false;
+    struct gsave_array *a=&s->arrays[value];const struct ain_type *e=sg_unwrap(t->array_type);
+    if(!e || t->rank>1)return false;
+    if(c->arrays[value]>=0){*out=c->arrays[value];return true;}
+    if(a->rank==-1){
+        int id=original9_node(g,SG_NULL,NULL);if(id<0)return false;
+        c->arrays[value]=id;*out=id;return true;
+    }
+    struct gsave_flat_array *flat=&a->flat_arrays[0];
+    if(flat->type!=e->data || !(struct_save_scalar(e->data)||e->data==AIN_STRING||e->data==AIN_STRUCT))return false;
+    int type=e->data==AIN_STRUCT?AIN_ARRAY_STRUCT:e->data==AIN_STRING?AIN_ARRAY_STRING:
+        e->data==AIN_FLOAT?AIN_ARRAY_FLOAT:e->data==AIN_BOOL?AIN_ARRAY_BOOL:AIN_ARRAY_INT;
+    struct page *p=alloc_page(ARRAY_PAGE,type,flat->nr_values);
+    p->array.rank=1;p->array.elem_slots=1;p->array.struct_type=e->struc;
+    p->array.struct_refs=t->array_type->data==AIN_WRAP;
+    int id=original9_node(g,SG_ARRAY,p);if(id<0){free_page(p);return false;}
+    c->arrays[value]=id;
+    for(int i=0;i<p->nr_vars;i++)
+        if(!original9_value(c,e,flat->values[i].value,-1,&p->values[i].i,depth+1))return false;
+    if(!sg_walk(p,sg_live_tags,g->nodes[id].tags))return false;
+    *out=id;return true;
+}
+
+static bool original9_load(const char *path, const struct page *roots)
+{
+    enum savefile_error error;struct savefile *file=savefile_read(path,&error);
+    if(!file)return false;
+    struct gsave *s=xcalloc(1,sizeof(*s));struct sg_graph graph={.nr_roots=roots->nr_vars};
+    bool ok=file->len<=STRUCT_SAVE_MAX && original9_parse(file->buf,file->len,s)
+        && s->nr_ain_globals==roots->nr_vars;
+    savefile_free(file);
+    struct original9_import c={.save=s,.graph=&graph};
+    if(ok){
+        c.records=xmalloc(s->nr_records*sizeof(int));c.arrays=xmalloc(s->nr_arrays*sizeof(int));c.strings=xmalloc(s->nr_strings*sizeof(int));
+        for(int i=0;i<s->nr_records;i++)c.records[i]=-1;
+        for(int i=0;i<s->nr_arrays;i++)c.arrays[i]=-1;
+        for(int i=0;i<s->nr_strings;i++)c.strings[i]=-1;
+        graph.roots=xcalloc(graph.nr_roots,sizeof(int));graph.slots=xcalloc(heap_size,sizeof(int));
+        for(int i=0;ok&&i<roots->nr_vars;i++){
+            int live=roots->values[i].i;struct ain_type t={.data=AIN_STRUCT,.struc=heap_get_page(live)->index};
+            ok=s->globals[i].type==AIN_STRUCT && original9_value(&c,&t,s->globals[i].value,live,&graph.roots[i],0);
+        }
+        for(int i=0;ok&&i<graph.count;i++){
+            struct sg_context context={&graph,i};
+            if(graph.nodes[i].page)ok=sg_walk(graph.nodes[i].page,sg_validate_value,&context);
+        }
+    }
+    if(ok)sg_apply(&graph,roots);
+    free(c.records);free(c.arrays);free(c.strings);sg_free(&graph);
+    for(int i=0;s->arrays && i<s->nr_arrays;i++)
+        if(!s->arrays[i].flat_arrays)s->arrays[i].nr_flat_arrays=0;
+    for(int i=0;s->struct_defs && i<s->nr_struct_defs;i++)
+        if(!s->struct_defs[i].fields)s->struct_defs[i].nr_fields=0;
+    gsave_free(s);
+    return ok;
+}
+
 bool struct_save_file(const char *filename, const struct page *roots, bool save_folder, bool load)
 {
 	if (!*filename || !struct_save_valid_list(roots))
@@ -1404,6 +1631,13 @@ bool struct_save_file(const char *filename, const struct page *roots, bool save_
 		off_t disk_size = file_size(path);
 		size_t len = 0;
 		uint8_t *data = disk_size > 0 && disk_size <= STRUCT_SAVE_MAX ? file_read(path, &len) : NULL;
+		if (data && len >= 8 && !memcmp(data, "GD\x01\x01", 4)) {
+			bool valid_size = LittleEndian_getDW(data, 4) <= STRUCT_SAVE_MAX;
+			free(data);
+			ok = valid_size && original9_load(path, roots);
+			free(path);
+			return ok;
+		}
 		struct buffer in;
 		buffer_init(&in, data, len);
 		if (data && buffer_check_bytes(&in, struct_graph_magic, sizeof(struct_graph_magic))) {

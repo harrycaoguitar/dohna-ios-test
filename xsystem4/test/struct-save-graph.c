@@ -232,6 +232,60 @@ static void check_game_metadata(const char *path)
 }
 #endif
 
+static void write_original9(const char *path, struct buffer *raw)
+{
+    FILE *fp=file_open_utf8(path,"wb");assert(fp);
+    struct savefile file={.buf=raw->buf,.len=raw->index,.compression_level=1};
+    assert(savefile_write(&file,fp)==SAVEFILE_SUCCESS);assert(!fclose(fp));
+}
+
+static void check_original9_format(int target, struct page *roots)
+{
+    struct buffer w={0};
+    buffer_write_cstringz(&w,"serialize_struct");
+    buffer_write_int32(&w,1000);buffer_write_int32(&w,9);buffer_write_int32(&w,64);buffer_write_int32(&w,1);
+    size_t table=w.index;for(int i=0;i<12;i++)buffer_write_int32(&w,0);
+    buffer_write_cstringz(&w,"serialize_struct");
+    buffer_write_int32_at(&w,table,w.index);buffer_write_int32_at(&w,table+4,2);
+    buffer_write_int32(&w,-1);buffer_write_int32(&w,1);buffer_write_int32(&w,0);
+    buffer_write_int32(&w,0);buffer_write_int32(&w,2);buffer_write_int32(&w,0);buffer_write_int32(&w,1);
+    buffer_write_int32_at(&w,table+8,w.index);buffer_write_int32_at(&w,table+12,2);
+    buffer_write_int32(&w,AIN_STRUCT);buffer_write_int32(&w,AIN_STRUCT);buffer_write_int32(&w,1);buffer_write_cstringz(&w,"");buffer_write_int32(&w,0);
+    buffer_write_int32(&w,AIN_VOID);buffer_write_int32(&w,AIN_VOID);buffer_write_int32(&w,0);buffer_write_cstringz(&w,"");buffer_write_int32(&w,0);
+    buffer_write_int32_at(&w,table+16,w.index);buffer_write_int32_at(&w,table+20,1);
+    buffer_write_cstringz(&w,"original-event");
+    buffer_write_int32_at(&w,table+24,w.index);
+    buffer_write_int32_at(&w,table+32,w.index);buffer_write_int32_at(&w,table+36,2);
+    size_t integer=w.index;buffer_write_int32(&w,2468);buffer_write_int32(&w,0);
+    buffer_write_int32(&w,1);buffer_write_cstringz(&w,"Legacy");buffer_write_int32(&w,2);
+    buffer_write_int32(&w,AIN_INT);buffer_write_int32(&w,AIN_INT);buffer_write_cstringz(&w,"integer");
+    buffer_write_int32(&w,AIN_STRING);buffer_write_int32(&w,AIN_STRING);buffer_write_cstringz(&w,"string");
+    buffer_write_int32_at(&w,table+40,w.index);
+    char *path=savedir_path("original9.asd");write_original9(path,&w);
+    size_t before=live_slots();
+    assert(struct_save_file("original9.asd",roots,true,true));
+    assert(heap_get_page(target)->values[0].i==2468);
+    assert(!strcmp(heap_get_string(heap_get_page(target)->values[1].i)->text,"original-event"));
+    size_t size;uint8_t *bytes=file_read(path,&size);assert(bytes && !memcmp(bytes,"GD\1\1",4));free(bytes);
+    assert(struct_save_file("imported9.asd",roots,true,false));
+    heap_get_page(target)->values[0].i=-8;
+    assert(struct_save_file("imported9.asd",roots,true,true));assert(heap_get_page(target)->values[0].i==2468);
+    for(int i=0;i<30;i++)assert(struct_save_file("original9.asd",roots,true,true));
+    assert(live_slots()==before);
+    // Every truncation must fail without touching a live object or leaking.
+    size_t full=w.index;
+    for(size_t length=0;length<full;length++){
+        w.index=length;write_original9(path,&w);
+        assert(!struct_save_file("original9.asd",roots,true,true));
+        assert(heap_get_page(target)->values[0].i==2468 && live_slots()==before);
+    }
+    w.index=full;buffer_write_int32_at(&w,integer+4,2);write_original9(path,&w);
+    assert(!struct_save_file("original9.asd",roots,true,true));
+    assert(heap_get_page(target)->values[0].i==2468 && live_slots()==before);
+    free(path);free(w.buf);
+    puts("PASS: original GD SerializeStruct v9 imports by schema, migrates to native graph, repeats without leaks and rejects all truncations/invalid references atomically");
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc == 2 || argc == 3);
@@ -392,6 +446,7 @@ int main(int argc, char **argv)
 	assert(heap_get_page(legacy)->values[0].i == 4321);
 	assert(!strcmp(heap_get_string(heap_get_page(legacy)->values[1].i)->text, "legacy"));
 	puts("PASS: existing XS4S1 scalar/string saves remain readable");
+	check_original9_format(legacy, legacy_roots);
 #ifndef STRUCT_SAVE_BASELINE
 	// Break the fixture's explicit self-cycle, then verify every graph owner.
 	heap_unref(heap_get_page(fresh_battle)->values[5].i);
