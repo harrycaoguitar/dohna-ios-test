@@ -49,6 +49,30 @@ static void button(uint32_t type, int x, int y)
 	assert(SDL_PushEvent(&e) == 1); pump();
 }
 
+static void batched_swipe(Uint32 which)
+{
+	SDL_Event e = {.type = SDL_MOUSEBUTTONDOWN};
+	e.button.which = which; e.button.button = SDL_BUTTON_LEFT;
+	e.button.state = SDL_PRESSED; e.button.x = 200; e.button.y = 400;
+	assert(SDL_PushEvent(&e) == 1);
+	e = (SDL_Event){.type = SDL_MOUSEMOTION};
+	e.motion.which = which; e.motion.x = 220; e.motion.y = 300;
+	assert(SDL_PushEvent(&e) == 1);
+	e = (SDL_Event){.type = SDL_MOUSEBUTTONUP};
+	e.button.which = which; e.button.button = SDL_BUTTON_LEFT;
+	e.button.state = SDL_RELEASED; e.button.x = 220; e.button.y = 300;
+	assert(SDL_PushEvent(&e) == 1); pump();
+	pump(); assert(key_is_down(VK_LBUTTON));
+	assert(touch_position.x == 200 && touch_position.y == 400);
+	pump();
+	printf("Batched pointer %u: held=%d position=%d,%d\n", which,
+		key_is_down(VK_LBUTTON), touch_position.x, touch_position.y);
+	assert(key_is_down(VK_LBUTTON));
+	assert(touch_position.x == 220 && touch_position.y == 300);
+	pump(); assert(!key_is_down(VK_LBUTTON));
+	assert(STAILQ_EMPTY(&touch_buttons));
+}
+
 int main(void)
 {
 	SDL_SetMainReady(); setvbuf(stdout, NULL, _IONBF, 0);
@@ -69,6 +93,17 @@ int main(void)
 	assert(touch_position.x == 250 && touch_position.y == 300);
 	button(SDL_MOUSEBUTTONUP, 250, 300); pump(); assert(!key_is_down(VK_LBUTTON));
 	puts("PASS: held touch follows drag coordinates and releases cleanly");
+	batched_swipe(SDL_TOUCH_MOUSEID); batched_swipe(0);
+	puts("PASS: batched touch and v14 mouse swipes expose movement before release");
+	// A platform interruption must discard both motion and button backlog.
+	tap.type = SDL_MOUSEBUTTONDOWN; tap.button.state = SDL_PRESSED;
+	assert(SDL_PushEvent(&tap) == 1);
+	motion.motion.x = 260; assert(SDL_PushEvent(&motion) == 1);
+	SDL_Event cancel = {.type = SDL_APP_WILLENTERBACKGROUND};
+	assert(SDL_PushEvent(&cancel) == 1); pump(); pump();
+	assert(!key_is_down(VK_LBUTTON) && STAILQ_EMPTY(&touch_buttons));
+	batched_swipe(SDL_TOUCH_MOUSEID);
+	puts("PASS: canceled batched input leaves no stale motion and the next swipe works");
 	finger(SDL_FINGERDOWN, 1, .4f, .4f); finger(SDL_FINGERDOWN, 2, .5f, .4f);
 	finger(SDL_FINGERUP, 1, .5f, .4f); finger(SDL_FINGERUP, 0, .4f, .4f);
 	pump(); assert(key_is_down(VK_RBUTTON)); pump(); assert(!key_is_down(VK_RBUTTON));

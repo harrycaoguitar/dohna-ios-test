@@ -83,6 +83,37 @@ static void check_fling_interruptions(void)
 	puts("PASS: explicit stop, canceled input, EndInput, tap-to-stop and long frame terminate inertia once without a click");
 }
 
+static void check_batched_swipe(Uint32 which)
+{
+	PE_CancelInput(); frame(20, 60, false); PE_ReleaseMessage();
+	clear_touch_buttons(); SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+	SDL_Event e = {.type = SDL_MOUSEBUTTONDOWN};
+	e.button.which = which; e.button.button = SDL_BUTTON_LEFT;
+	e.button.state = SDL_PRESSED; e.button.x = 20; e.button.y = 60;
+	assert(SDL_PushEvent(&e) == 1);
+	for (int y = 50; y >= 20; y -= 10) {
+		e = (SDL_Event){.type = SDL_MOUSEMOTION};
+		e.motion.which = which; e.motion.x = 30; e.motion.y = y;
+		assert(SDL_PushEvent(&e) == 1);
+	}
+	e = (SDL_Event){.type = SDL_MOUSEBUTTONUP};
+	e.button.which = which; e.button.button = SDL_BUTTON_LEFT;
+	e.button.state = SDL_RELEASED; e.button.x = 30; e.button.y = 20;
+	assert(SDL_PushEvent(&e) == 1);
+	handle_events(); PE_UpdateInputState(16); PE_ReleaseMessage();
+	SDL_Delay(50); handle_events(); PE_UpdateInputState(16); PE_ReleaseMessage();
+	assert(key_is_down(VK_LBUTTON));
+	SDL_Delay(50); handle_events(); PE_UpdateInputState(16);
+	assert(key_is_down(VK_LBUTTON));
+	assert(swipe_events(true, 20, 60, 30, 20) == 2);
+	handle_events(); PE_UpdateInputState(16);
+	assert(!key_is_down(VK_LBUTTON));
+	assert(!swipe_events(false, 0, 0, 0, 0));
+	PE_StopSwipe(); assert(swipe_events(true, 0, 0, 0, 0) == 1);
+	assert(STAILQ_EMPTY(&touch_buttons));
+	printf("PASS: same-poll pointer %u swipe reaches original AIN begin/move/end without a click\n", which);
+}
+
 int main(int argc, char **argv)
 {
 	assert(!drag_regression_main(argc, argv));
@@ -150,5 +181,6 @@ int main(int argc, char **argv)
 	Point fast = check_fling(8), slow = check_fling(32);
 	assert(abs(fast.x-slow.x)<=2 && abs(fast.y-slow.y)<=2);
 	check_fling_interruptions();
+	check_batched_swipe(SDL_TOUCH_MOUSEID); check_batched_swipe(0);
 	return 0;
 }

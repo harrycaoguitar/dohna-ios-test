@@ -187,12 +187,14 @@ static uint32_t last_keyevent_timestamp;
 #define DEFERRED_KEY_DELAY 10
 #endif
 
-// Keep a quick tap's press and release visible to the game's frame polling.
+// Keep pointer transitions, including a quick swipe's held movement, visible
+// to the game's frame polling even when SDL batches a whole gesture.
 struct touch_button_event {
-	SDL_MouseButtonEvent event;
+	SDL_Event event;
 	STAILQ_ENTRY(touch_button_event) entry;
 };
 static STAILQ_HEAD(, touch_button_event) touch_buttons = STAILQ_HEAD_INITIALIZER(touch_buttons);
+static struct touch_button_event *touch_tail;
 static uint32_t touch_next_transition;
 static enum sact_keycode touch_button;
 static SDL_Point touch_position;
@@ -432,11 +434,22 @@ static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 	}
 }
 
-static void queue_touch_button(SDL_MouseButtonEvent e)
+static void queue_touch_event(SDL_Event e)
 {
+	// Polling needs the latest position, not a backlog of every platform sample.
+	if (e.type == SDL_MOUSEMOTION && touch_tail && touch_tail->event.type == SDL_MOUSEMOTION) {
+		touch_tail->event = e;
+		return;
+	}
 	struct touch_button_event *ev = xmalloc(sizeof(*ev));
 	ev->event = e;
 	STAILQ_INSERT_TAIL(&touch_buttons, ev, entry);
+	touch_tail = ev;
+}
+
+static void queue_touch_button(SDL_MouseButtonEvent e)
+{
+	queue_touch_event((SDL_Event){.button = e});
 }
 
 static void clear_touch_buttons(void)
@@ -446,6 +459,7 @@ static void clear_touch_buttons(void)
 		STAILQ_REMOVE_HEAD(&touch_buttons, entry);
 		free(ev);
 	}
+	touch_tail = NULL;
 	if (touch_button)
 		key_state[touch_button] = false;
 	key_state[VK_LBUTTON] = false;
@@ -732,10 +746,19 @@ static void fire_deferred_events(void)
 
 	struct touch_button_event *ev = STAILQ_FIRST(&touch_buttons);
 	if (ev && (!touch_next_transition || SDL_TICKS_PASSED(now, touch_next_transition))) {
-		synthetic_mouse_event(&ev->event);
+		if (ev->event.type == SDL_MOUSEMOTION) {
+			if (touch_button) {
+				touch_position = (SDL_Point){ev->event.motion.x, ev->event.motion.y};
+				touch_position_valid = true;
+			}
+		} else {
+			synthetic_mouse_event(&ev->event.button);
+			touch_next_transition = now + TOUCH_TRANSITION_DELAY;
+		}
 		STAILQ_REMOVE_HEAD(&touch_buttons, entry);
+		if (STAILQ_EMPTY(&touch_buttons))
+			touch_tail = NULL;
 		free(ev);
-		touch_next_transition = now + TOUCH_TRANSITION_DELAY;
 	}
 	// Long touch emulates pressing the Ctrl key.
 	if (long_touch_start_timestamp && long_touch_start_timestamp + LONG_TOUCH_DURATION < now) {
@@ -871,12 +894,16 @@ void handle_events(void)
 			}
 			break;
 		case SDL_MOUSEMOTION:
-			if (e.motion.which != SDL_TOUCH_MOUSEID) {
-				touch_position_valid = false;
-				if (e.motion.xrel || e.motion.yrel)
-					cursor_physical_motion();
-			} else if (touch_button && STAILQ_EMPTY(&touch_buttons)) {
+			if (e.motion.which != SDL_TOUCH_MOUSEID && (e.motion.xrel || e.motion.yrel))
+				cursor_physical_motion();
+			if ((e.motion.which == SDL_TOUCH_MOUSEID || AIN_VERSION_GTE(ain, 14, 0))
+					&& !STAILQ_EMPTY(&touch_buttons)) {
+				queue_touch_event(e);
+			} else if (touch_button) {
 				touch_position = (SDL_Point){e.motion.x, e.motion.y};
+				touch_position_valid = true;
+			} else if (e.motion.which != SDL_TOUCH_MOUSEID) {
+				touch_position_valid = false;
 			}
 			break;
 		case SDL_MOUSEWHEEL:
