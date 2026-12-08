@@ -13,6 +13,10 @@
  */
 extern int xsystem4_main(int argc, char *argv[]);
 
+bool gfx_ios_is_ipad(void) {
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+}
+
 SDL_Rect gfx_ios_safe_area(SDL_Window *window, int drawable_w, int drawable_h) {
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
@@ -76,6 +80,8 @@ static void redirectLogsToDocuments(void) {
 int SDL_main(int argc, char *argv[]) {
     @autoreleasepool {
         redirectLogsToDocuments();
+        printf("[iOS Launcher] Presentation: %s\n", gfx_ios_is_ipad()
+            ? "iPad full-screen stretch (uncropped)" : "phone safe-area aspect fit");
 
         // 将存档根目录指向 Documents/，方便在 iPad「文件」App 中直接管理 多娜多娜/SaveData
         NSArray<NSString *> *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);

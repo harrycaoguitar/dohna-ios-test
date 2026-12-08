@@ -379,8 +379,11 @@ void gfx_update_screen_scale(void)
 	SDL_Rect bounds = {0, 0, sdl.drawable_w, sdl.drawable_h};
 #ifdef __IOS__
 	bounds = gfx_ios_safe_area(sdl.window, sdl.drawable_w, sdl.drawable_h);
-#endif
+	sdl.viewport = gfx_mobile_viewport(sdl.w, sdl.h, sdl.drawable_w, sdl.drawable_h,
+		bounds, gfx_ios_is_ipad());
+#else
 	sdl.viewport = gfx_fit_viewport_in_rect(sdl.w, sdl.h, bounds);
+#endif
 }
 
 void gfx_set_wait_vsync(bool wait)

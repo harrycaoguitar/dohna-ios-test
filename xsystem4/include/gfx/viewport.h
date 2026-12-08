@@ -31,6 +31,17 @@ static inline SDL_Rect gfx_fit_viewport_in_rect(int logical_w, int logical_h, SD
 
 struct SDL_Window;
 SDL_Rect gfx_ios_safe_area(struct SDL_Window *window, int drawable_w, int drawable_h);
+bool gfx_ios_is_ipad(void);
+
+// The fixed-size game canvas fills an iPad without cropping its controls.
+// Phones retain aspect-fit inside the notch/home-indicator safe area.
+static inline SDL_Rect gfx_mobile_viewport(int logical_w, int logical_h, int dw, int dh,
+		SDL_Rect safe, bool ipad)
+{
+	if (logical_w <= 0 || logical_h <= 0 || dw <= 0 || dh <= 0)
+		return (SDL_Rect){0};
+	return ipad ? (SDL_Rect){0, 0, dw, dh} : gfx_fit_viewport_in_rect(logical_w, logical_h, safe);
+}
 
 // Convert directly from window points to the logical surface; rounding the
 // drawable's edges to window points first shifts hitboxes on Retina displays.

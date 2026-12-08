@@ -9,10 +9,12 @@
 #include "gfx/gfx.h"
 #include "gfx/private.h"
 #include "gfx/viewport.h"
+#include "input.h"
 
 static SDL_Color *presented;
 static int presented_w, presented_h;
 static int inset_left, inset_top, inset_right, inset_bottom;
+static bool test_ipad;
 
 // Exercise the production iOS presentation path on an actual desktop GL
 // drawable. Only UIKit's device-provided safe insets are substituted.
@@ -33,6 +35,8 @@ static void capture_swap(SDL_Window *window)
 #include MOBILE_VIDEO_SOURCE
 #undef SDL_GL_SwapWindow
 #undef __IOS__
+
+bool gfx_ios_is_ipad(void) { return test_ipad; }
 
 SDL_Rect gfx_ios_safe_area(SDL_Window *window, int dw, int dh)
 {
@@ -61,16 +65,17 @@ static void point(int x, int y, SDL_Color expected)
 		&& abs(actual.b - expected.b) <= 1);
 }
 
-static void check(const char *name, int w, int h, int left, int top, int right, int bottom)
+static void check(const char *name, int w, int h, int left, int top, int right, int bottom, bool ipad)
 {
+	test_ipad = ipad;
 	SDL_SetWindowSize(sdl.window, w, h);
 	SDL_PumpEvents();
 	inset_left = left; inset_top = top; inset_right = right; inset_bottom = bottom;
 	gfx_update_screen_scale();
 	gfx_swap();
 	SDL_Rect safe = gfx_ios_safe_area(sdl.window, presented_w, presented_h);
-	SDL_Rect expected = gfx_fit_viewport(1280, 720, safe.w, safe.h);
-	expected.x += safe.x; expected.y += safe.y;
+	SDL_Rect expected = ipad ? (SDL_Rect){0,0,presented_w,presented_h}
+		: gfx_fit_viewport_in_rect(1280, 720, safe);
 	SDL_Rect vp = sdl.viewport;
 	printf("%s: safe %d,%d %dx%d; actual viewport %d,%d %dx%d; expected %d,%d %dx%d\n",
 		name, safe.x, safe.y, safe.w, safe.h, vp.x, vp.y, vp.w, vp.h,
@@ -81,11 +86,12 @@ static void check(const char *name, int w, int h, int left, int top, int right, 
 	point(16, 704, (SDL_Color){0,0,255,255});
 	point(1264, 704, (SDL_Color){255,255,0,255});
 	int white_left = presented_w, white_right = -1, white_top = presented_h, white_bottom = -1;
-	int outside = 0;
+	int outside = 0, black_inside = 0;
 	for (int y = 0; y < presented_h; y++) for (int x = 0; x < presented_w; x++) {
 		SDL_Color c = pixel(x, y);
 		if (x < vp.x || y < vp.y || x >= vp.x + vp.w || y >= vp.y + vp.h)
 			outside += c.r != 0 || c.g != 0 || c.b != 0;
+		else black_inside += c.r == 0 && c.g == 0 && c.b == 0;
 		if (c.r >= 250 && c.g >= 250 && c.b >= 250) {
 			if (x < white_left) white_left = x;
 			if (x > white_right) white_right = x;
@@ -94,12 +100,31 @@ static void check(const char *name, int w, int h, int left, int top, int right, 
 		}
 	}
 	assert(!outside);
+	assert(!black_inside);
 	assert(white_right > white_left && white_bottom > white_top);
-	assert(abs((white_right - white_left) - (white_bottom - white_top)) <= 1);
+	assert(abs((white_right-white_left+1) - (int)(100.0 * vp.w/1280)) <= 2);
+	assert(abs((white_bottom-white_top+1) - (int)(100.0 * vp.h/720)) <= 2);
+	if (!ipad) assert(abs((white_right - white_left) - (white_bottom - white_top)) <= 1);
+	SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+	const int targets[][2] = {{16,16},{1264,16},{16,704},{1264,704},{640,360},{1160,579}};
+	for (unsigned i=0; i<sizeof(targets)/sizeof(*targets); i++) {
+		int ww, wh; SDL_GetWindowSize(sdl.window, &ww, &wh);
+		int wx=gfx_logical_to_window(targets[i][0],1280,vp.x,vp.w,presented_w,ww);
+		int wy=gfx_logical_to_window(targets[i][1],720,vp.y,vp.h,presented_h,wh);
+		SDL_Event e={.type=SDL_MOUSEBUTTONDOWN}; e.button.which=SDL_TOUCH_MOUSEID;
+		e.button.button=SDL_BUTTON_LEFT; e.button.state=SDL_PRESSED; e.button.x=wx; e.button.y=wy;
+		assert(SDL_PushEvent(&e)==1); handle_events(); SDL_Delay(45); handle_events();
+		assert(key_is_down(VK_LBUTTON));
+		int x,y; mouse_get_pos(&x,&y); assert(abs(x-targets[i][0])<=2 && abs(y-targets[i][1])<=2);
+		e.type=SDL_MOUSEBUTTONUP; e.button.state=SDL_RELEASED;
+		assert(SDL_PushEvent(&e)==1); handle_events(); SDL_Delay(45); handle_events();
+		assert(!key_is_down(VK_LBUTTON));
+	}
 	GLint viewport[4]; glGetIntegerv(GL_VIEWPORT, viewport);
 	assert(viewport[0] == 0 && viewport[1] == 0 && viewport[2] == 1280 && viewport[3] == 720);
 	assert(glGetError() == GL_NO_ERROR);
-	puts("PASS: four corners visible, central square undistorted, margins black, logical canvas restored");
+	puts(ipad ? "PASS: iPad all pixels filled, four corners uncropped, six actual touch events map correctly"
+		: "PASS: phone safe-area/aspect ratio preserved, six actual touch events map correctly");
 }
 
 int main(void)
@@ -116,12 +141,14 @@ int main(void)
 	gfx_fill(canvas, 0, 688, 32, 32, 0, 0, 255);
 	gfx_fill(canvas, 1248, 688, 32, 32, 255, 255, 0);
 	gfx_fill(canvas, 590, 310, 100, 100, 255, 255, 255);
-	check("phone notch left", 1200, 600, 44, 0, 0, 21);
-	check("phone notch right", 1200, 600, 0, 0, 44, 21);
-	check("iPad 4:3", 1024, 768, 0, 0, 0, 20);
-	check("iPad wider", 1180, 820, 0, 0, 0, 20);
-	check("phone portrait transition", 600, 1200, 0, 59, 0, 34);
-	check("landscape restored", 1200, 600, 44, 0, 0, 21);
+	check("phone notch left", 1200, 600, 44, 0, 0, 21, false);
+	check("phone notch right", 1200, 600, 0, 0, 44, 21, false);
+	check("iPad 4:3", 1024, 768, 0, 0, 0, 20, true);
+	check("iPad wider", 1180, 820, 0, 0, 0, 20, true);
+	check("iPad mini", 1133, 744, 0, 0, 0, 20, true);
+	check("phone portrait transition", 600, 1200, 0, 59, 0, 34, false);
+	check("iPad restored after phone mode", 1024, 768, 0, 0, 0, 20, true);
+	check("landscape restored", 1200, 600, 44, 0, 0, 21, false);
 	free(presented); presented = NULL;
 	return 0;
 }
