@@ -753,12 +753,12 @@ static void fire_deferred_events(void)
 			}
 		} else {
 			synthetic_mouse_event(&ev->event.button);
-			touch_next_transition = now + TOUCH_TRANSITION_DELAY;
 		}
 		STAILQ_REMOVE_HEAD(&touch_buttons, entry);
 		if (STAILQ_EMPTY(&touch_buttons))
 			touch_tail = NULL;
 		free(ev);
+		touch_next_transition = now + TOUCH_TRANSITION_DELAY;
 	}
 	// Long touch emulates pressing the Ctrl key.
 	if (long_touch_start_timestamp && long_touch_start_timestamp + LONG_TOUCH_DURATION < now) {

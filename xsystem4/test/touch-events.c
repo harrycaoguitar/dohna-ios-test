@@ -69,6 +69,9 @@ static void batched_swipe(Uint32 which)
 		key_is_down(VK_LBUTTON), touch_position.x, touch_position.y);
 	assert(key_is_down(VK_LBUTTON));
 	assert(touch_position.x == 220 && touch_position.y == 300);
+	// vmKey and vmCursor can both pump input before PartsEngine polls it.
+	test_clock -= 50; handle_events();
+	assert(key_is_down(VK_LBUTTON)); test_clock += 50;
 	pump(); assert(!key_is_down(VK_LBUTTON));
 	assert(STAILQ_EMPTY(&touch_buttons));
 }

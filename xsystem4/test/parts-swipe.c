@@ -106,7 +106,7 @@ static void check_batched_swipe(Uint32 which)
 	SDL_Delay(50); handle_events(); PE_UpdateInputState(16);
 	assert(key_is_down(VK_LBUTTON));
 	assert(swipe_events(true, 20, 60, 30, 20) == 2);
-	handle_events(); PE_UpdateInputState(16);
+	SDL_Delay(50); handle_events(); PE_UpdateInputState(16);
 	assert(!key_is_down(VK_LBUTTON));
 	assert(!swipe_events(false, 0, 0, 0, 0));
 	PE_StopSwipe(); assert(swipe_events(true, 0, 0, 0, 0) == 1);
