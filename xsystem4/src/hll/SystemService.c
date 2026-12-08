@@ -59,6 +59,31 @@ static struct game_variable {
 } *game_variables;
 static int nr_game_variables;
 
+static struct string **backup_save_names;
+static size_t nr_backup_save_names;
+
+static void SystemService_AddBackupSaveFileName(struct string *name)
+{
+	if (!name || !name->size) return;
+	for (size_t i = 0; i < nr_backup_save_names; i++)
+		if (!strcmp(backup_save_names[i]->text, name->text)) return;
+	backup_save_names = xrealloc(backup_save_names, (nr_backup_save_names + 1) * sizeof(*backup_save_names));
+	backup_save_names[nr_backup_save_names++] = string_dup(name);
+}
+
+static void SystemService_BackupSaveFile(void)
+{
+	for (size_t i = 0; i < nr_backup_save_names; i++)
+		if (!backup_save_file(backup_save_names[i]->text))
+			WARNING("Could not back up save file: %s", display_sjis0(backup_save_names[i]->text));
+}
+
+static void SystemService_ModuleFini(void)
+{
+	for (size_t i = 0; i < nr_backup_save_names; i++) free_string(backup_save_names[i]);
+	free(backup_save_names); backup_save_names = NULL; nr_backup_save_names = 0;
+}
+
 static int game_variable_index(const struct string *key)
 {
 	for (int i = 0; i < nr_game_variables; i++)
@@ -244,15 +269,16 @@ enum window_settings_id {
 #define NR_MOUSE_CURSOR_CONFIG 3
 static int mouse_cursor_config[NR_MOUSE_CURSOR_CONFIG] = {0};
 
-static void save_window_settings(void)
+static bool save_window_settings(void)
 {
 	cJSON *root = cJSON_CreateObject();
 	cJSON_AddBoolToObject(root, "wait_vsync", window_settings.wait_vsync);
 	cJSON *cursor = cJSON_AddArrayToObject(root, "cursor_policies");
 	for (int i = 0; i < NR_MOUSE_CURSOR_CONFIG; i++)
 		cJSON_AddItemToArray(cursor, cJSON_CreateBool(mouse_cursor_config[i] != 0));
-	save_json("WindowSetting.json", root);
+	bool saved = save_json("WindowSetting.json", root);
 	cJSON_Delete(root);
+	return saved;
 }
 
 static void load_window_settings(void)
@@ -308,8 +334,7 @@ static bool SystemService_SetWindowSetting(int type, int value)
 		WARNING("Invalid window setting type: %d", type);
 		return false;
 	}
-	save_window_settings();
-	return true;
+	return save_window_settings();
 }
 
 static bool SystemService_GetWindowSetting(int type, int *value)
@@ -352,8 +377,7 @@ static bool SystemService_SetMouseCursorConfig(int type, int value)
 	}
 	mouse_cursor_config[type] = value;
 	mouse_set_cursor_config(type, value != 0);
-	save_window_settings();
-	return true;
+	return save_window_settings();
 }
 
 static bool SystemService_GetMouseCursorConfig(int type, int *value)
@@ -830,6 +854,9 @@ HLL_LIBRARY(SystemService,
 	    HLL_EXPORT(GameVariable_GetKey, SystemService_GameVariable_GetKey),
 	    HLL_EXPORT(GameVariable_Erase, SystemService_GameVariable_Erase),
 	    HLL_EXPORT(_ModuleInit, SystemService_ModuleInit),
+	    HLL_EXPORT(_ModuleFini, SystemService_ModuleFini),
+	    HLL_EXPORT(AddBackupSaveFileName, SystemService_AddBackupSaveFileName),
+	    HLL_EXPORT(BackupSaveFile, SystemService_BackupSaveFile),
 	    HLL_EXPORT(GetMixerNumof, mixer_get_numof),
 	    HLL_EXPORT(GetMixerName, SystemService_GetMixerName),
 	    HLL_EXPORT(GetMixerVolume, mixer_get_volume),

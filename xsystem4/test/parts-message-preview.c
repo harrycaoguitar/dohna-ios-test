@@ -23,6 +23,12 @@ static SDL_Color *render_specific(struct parts *part)
 
 static SDL_Color *render(int no) { return render_specific(parts_try_get(no)); }
 
+static void first_flat_name(const char *name, void *user)
+{
+	struct string **selected = user;
+	if (!*selected) *selected = cstr_to_string(name);
+}
+
 static void release(struct activity *a)
 {
 	for (int i = a->nr_parts - 1; i >= 0; i--) if (parts_try_get(a->parts[i].number)) parts_release(a->parts[i].number);
@@ -50,11 +56,74 @@ int main(void)
 	if (!loaded) return 1;
 	assert(mw->area_x == 130 && mw->area_y == 62 && mw->area_w == 940 && mw->area_h == 181);
 	assert(mw->speed == 23 && !mw->wrapping);
+	assert(PartsEngine_GetMessageWindowTextOriginPosMode(no) == PARTS_ALIGN_TOP_LEFT);
+	struct string *flat = PartsEngine_GetMessageWindowFlatName(no);
+	assert(!flat->size); free_string(flat);
+	struct parts *key_wait = parts_try_get(mw->key_wait_no);
+	assert(key_wait && key_wait->parent == window && !key_wait->local.show && !key_wait->clickable);
+	assert(key_wait->sprites[0].type == PARTS_SPRITE_CG && key_wait->sprites[0].common.w > 0);
+	assert(PartsEngine_GetKeyWaitPosX(no) == 755 && PartsEngine_GetKeyWaitPosY(no) == 148);
+	struct string *key_name = NULL; int start, count, time;
+	PartsEngine_GetKeyWaitCGName(no, &key_name, &start, &count, &time);
+	assert(key_name->size > 0 && !start && !count && !time); free_string(key_name);
 	struct parts *text = parts_try_get(mw->text_no); assert(text && text->parent == window);
 	assert(fabsf(text->global.scale.x - .66f) < .001f);
 	SDL_Color *before = render(no); int ink = 0;
 	for (int i = 0; i < 1280 * 720; i++) ink += before[i].a > 0;
 	printf("Original preview GL visible ink=%d; text inherited scale=%.2f\n", ink, text->global.scale.x); assert(ink > 1000);
+	PartsEngine_SetKeyWaitShow(no, true); PE_Update(0, true);
+	SDL_Color *marked = render(no); int marker_pixels = 0;
+	for (int i = 0; i < 1280 * 720; i++) marker_pixels += memcmp(&before[i], &marked[i], 4) != 0;
+	assert(marker_pixels > 5 && PartsEngine_IsKeyWaitShow(no)); free(marked);
+	struct page *marker_save = NULL; assert(PE_Save(&marker_save) && PE_Load(&marker_save)); PE_Update(0, true);
+	mw = pe_get_msgwin(no, false); assert(mw && PartsEngine_IsKeyWaitShow(no));
+	assert(parts_try_get(mw->key_wait_no)->parent == parts_try_get(no));
+	free_page(marker_save);
+	PE_SetWantSaveBackScene(no, true);
+	struct page *marker_back = NULL; assert(PE_SaveBackScene(&marker_back) && PE_LoadBackScene(&marker_back));
+	struct parts *back_marker_window = parts_back_scene_get(no);
+	assert(back_marker_window && back_marker_window->msgwin && back_marker_window->msgwin->key_wait_show);
+	assert(parts_back_scene_get(back_marker_window->msgwin->key_wait_no));
+	PE_ClearBackScene(); free_page(marker_back);
+	PartsEngine_SetKeyWaitShow(no, false); PE_Update(0, true);
+	PartsEngine_SetMessageWindowTextOriginPosMode(no, PARTS_ALIGN_BOTTOM_LEFT); PE_Update(0, true);
+	assert(PE_GetPartsOriginPosMode(mw->text_no) == PARTS_ALIGN_BOTTOM_LEFT);
+	marked = render(no); int shifted = 0;
+	for (int i = 0; i < 1280 * 720; i++) shifted += memcmp(&before[i], &marked[i], 4) != 0;
+	assert(shifted > 100); free(marked);
+	PartsEngine_SetMessageWindowTextOriginPosMode(no, PARTS_ALIGN_TOP_LEFT); PE_Update(0, true);
+	marked = render(no); assert(!memcmp(before, marked, 1280 * 720 * 4)); free(marked);
+	puts("PASS: original key-wait CG visibly toggles, survives snapshot, and text-origin changes actual rendering");
+	struct iarray_writer legacy_mw; iarray_init_writer(&legacy_mw, "MW24");
+	save_message_window(&legacy_mw, mw);
+	struct page *legacy_mw_page = iarray_to_page(&legacy_mw);
+	struct iarray_reader legacy_reader; assert(iarray_init_reader(&legacy_reader, legacy_mw_page, "MW24"));
+	struct pe_msgwin *legacy_state = load_message_window(&legacy_reader, 79699);
+	assert(legacy_state && !legacy_reader.error && iarray_end(&legacy_reader));
+	assert(legacy_state->text_origin_mode == PARTS_ALIGN_TOP_LEFT && legacy_state->key_wait_no == -1);
+	parts_get(79699)->msgwin = legacy_state; PE_ReleaseParts(79699);
+	free_page(legacy_mw_page); iarray_free_writer(&legacy_mw);
+	struct string *flat_asset = NULL; asset_foreach_name(ASSET_FLAT, first_flat_name, &flat_asset);
+	if (flat_asset) {
+	int flat_no = 79698;
+	PartsEngine_SetMessageWindowFlatName(flat_no, flat_asset);
+	struct string *actual_flat = PartsEngine_GetMessageWindowFlatName(flat_no);
+	assert(!strcmp(actual_flat->text, flat_asset->text)); free_string(actual_flat);
+	assert(parts_try_get(flat_no)->sprites[0].type == PARTS_SPRITE_FLAT);
+	PartsEngine_SetMessageWindowFlatShowWaitFrameNumber(flat_no, 3);
+	assert(PartsEngine_GetMessageWindowFlatShowWaitFrameNumber(flat_no) == 3);
+	assert(PartsEngine_BackMessageWindowFlatBeginFrame(flat_no));
+	assert(PartsEngine_StepMessageWindowFlatFinalFrame(flat_no));
+	PartsEngine_SetKeyWaitFlatName(flat_no, flat_asset);
+	actual_flat = PartsEngine_GetKeyWaitFlatName(flat_no);
+	assert(!strcmp(actual_flat->text, flat_asset->text)); free_string(actual_flat);
+	assert(parts_try_get(pe_get_msgwin(flat_no, false)->key_wait_no)->sprites[0].type == PARTS_SPRITE_FLAT);
+	PE_ReleaseParts(flat_no); free_string(flat_asset);
+	puts("PASS: actual FLAT window and marker use real animation backends");
+	} else {
+		puts("NOT RUN: game resource set has no FLAT archive; positive FLAT animation path lacks a fixture");
+	}
+	puts("PASS: legacy message snapshots retain safe defaults");
 	PartsEngine_UpdateComponent_v43(0, 0, true, 1, .2f);
 	SDL_Color *faded = render(no); int changed = 0, white = 0;
 	for (int i = 0; i < 1280 * 720; i++) {
@@ -83,7 +152,8 @@ int main(void)
 	assert(parts_back_scene_get(back_window->msgwin->text_no));
 	after = render_specific(back_window); assert(!memcmp(before, after, 1280 * 720 * 4)); free(after);
 	PE_ClearBackScene(); free_page(back);
-	int text_no = mw->text_no; release(a); assert(!parts_try_get(no) && !parts_try_get(text_no));
+	int text_no = mw->text_no, key_no = mw->key_wait_no;
+	release(a); assert(!parts_try_get(no) && !parts_try_get(text_no) && !parts_try_get(key_no));
 	assert(!pe_get_msgwin(no, false)); free(before);
 	for (int i = 0; i < 40; i++) {
 		int id = 79600 + i;

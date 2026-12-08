@@ -352,6 +352,11 @@ if not meson.is_cross_build()
             graph_save_objects += engine.extract_objects(source)
         endif
     endforeach
+    test('json-save-atomic', executable('test-json-save-atomic',
+            ['../test/json-save-atomic.c', '../test/engine-runtime.c', version_h],
+            objects : graph_save_objects, dependencies : xsystem4_deps,
+            include_directories : incdir, c_args : ['-UNDEBUG'],
+            link_args : static_link_args, win_subsystem : 'console'), args : ['src'])
     test('struct-save-graph', executable('test-struct-save-graph',
             ['../test/struct-save-graph.c', '../test/engine-runtime.c', version_h],
             objects : graph_save_objects, dependencies : xsystem4_deps,

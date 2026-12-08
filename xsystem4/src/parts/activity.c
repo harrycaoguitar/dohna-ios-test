@@ -1472,6 +1472,11 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 				// [10]=font_color[r,g,b], [11]=bold, [12]=edge_width, [13]=edge_color[r,g,b],
 				// [15]=char_space, [16]=line_space
 				extern void PartsEngine_SetMessageWindowCGName(int no, struct string *name);
+				extern void PartsEngine_SetMessageWindowFlatName(int no, struct string *name);
+				extern void PartsEngine_SetMessageWindowTextOriginPosMode(int no, int mode);
+				extern void PartsEngine_SetKeyWaitCGName(int no, struct string *name, int start, int count, int time);
+				extern void PartsEngine_SetKeyWaitFlatName(int no, struct string *name);
+				extern void PartsEngine_SetKeyWaitPos(int no, int x, int y, int z);
 				extern void PartsEngine_SetMessageWindowTextArea(int no, int x, int y, int w, int h);
 				extern void PartsEngine_SetMessageWindowTextFont(int no, int type, int size, int r, int g, int b,
 					float bold, int er, int eg, int eb, float edge);
@@ -1510,6 +1515,20 @@ static int pactex_load_part(struct activity *a, struct ex_tree *node, int parent
 				if (font_first && p->msgwin) {
 					p->msgwin->speed = pactex_leaf_int(c, 16, 0);
 					p->msgwin->wrapping = pactex_leaf_int(c, 17, 0);
+					PartsEngine_SetMessageWindowTextOriginPosMode(no, pactex_leaf_int(c, 11, 1));
+					struct string *flat = pactex_leaf_str(c, 12);
+					if (flat && flat->size) PartsEngine_SetMessageWindowFlatName(no, flat);
+					struct ex_tree *key = &c->children[20];
+					if (!key->is_leaf && key->nr_children >= 6) {
+						struct ex_list *position = pactex_leaf_list(key, 0);
+						PartsEngine_SetKeyWaitPos(no, pactex_list_int(position, 0, 0),
+							pactex_list_int(position, 1, 0), pactex_list_int(position, 2, 0));
+						struct string *cg = pactex_leaf_str(key, 1);
+						struct string *flat = pactex_leaf_str(key, 2);
+						if (cg && cg->size) PartsEngine_SetKeyWaitCGName(no, cg,
+							pactex_leaf_int(key, 3, 0), pactex_leaf_int(key, 4, 0), pactex_leaf_int(key, 5, 0));
+						if (flat && flat->size) PartsEngine_SetKeyWaitFlatName(no, flat);
+					}
 				}
 			} else if ((c->nr_children == 2 || c->nr_children == 3) &&
 			           c->children[1].is_leaf && c->children[1].leaf.value.type == EX_STRING) {

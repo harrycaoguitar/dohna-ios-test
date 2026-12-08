@@ -548,6 +548,10 @@ struct parts_context;
 
 struct pe_msgwin {
 	int parts_no, text_no;
+	int text_origin_mode, key_wait_no;
+	int key_wait_x, key_wait_y, key_wait_z;
+	int key_wait_start, key_wait_count, key_wait_time, flat_wait_frame;
+	bool key_wait_show;
 	int area_x, area_y, area_w, area_h;
 	int font_face, font_size;
 	int fr, fg, fb;
@@ -558,6 +562,7 @@ struct pe_msgwin {
 	int char_space, line_space, speed;
 	bool wrapping, fixed;
 	struct string *text, *cg_name;
+	struct string *flat_name, *key_wait_cg_name, *key_wait_flat_name;
 };
 
 struct parts {

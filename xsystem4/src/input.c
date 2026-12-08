@@ -197,6 +197,7 @@ static STAILQ_HEAD(, touch_button_event) touch_buttons = STAILQ_HEAD_INITIALIZER
 static struct touch_button_event *touch_tail;
 static uint32_t touch_next_transition;
 static enum sact_keycode touch_button;
+static uint32_t touch_button_mask;
 static SDL_Point touch_position;
 static bool touch_position_valid;
 #define TOUCH_TRANSITION_DELAY 40
@@ -416,21 +417,25 @@ static void mouse_event(SDL_MouseButtonEvent *e)
 
 static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 {
-	if (e->state == SDL_RELEASED && !touch_button)
+	enum sact_keycode code = sdl_to_sact_button(e->button);
+	if (!code || (e->state == SDL_RELEASED && !(touch_button_mask & (1u << code))))
 		return;
 	touch_position = (SDL_Point){e->x, e->y};
 	touch_position_valid = true;
 	if (e->state == SDL_PRESSED) {
 		int x, y;
-		if (window_to_game(e->x, e->y, &x, &y))
-			touch_button = sdl_to_sact_button(e->button);
-		else
+		if (!window_to_game(e->x, e->y, &x, &y))
 			return; // A tap on a letterbox bar must not open a menu or hit a control.
-		if (touch_button)
-			key_state[touch_button] = true;
-	} else if (touch_button) {
-		key_state[touch_button] = false;
-		touch_button = 0;
+		touch_button = code;
+		touch_button_mask |= 1u << code;
+		key_state[code] = true;
+	} else {
+		key_state[code] = false;
+		touch_button_mask &= ~(1u << code);
+		if (touch_button == code)
+			touch_button = touch_button_mask & (1u << VK_LBUTTON) ? VK_LBUTTON
+				: touch_button_mask & (1u << VK_RBUTTON) ? VK_RBUTTON
+				: touch_button_mask & (1u << VK_MBUTTON) ? VK_MBUTTON : 0;
 	}
 }
 
@@ -462,8 +467,11 @@ static void clear_touch_buttons(void)
 	touch_tail = NULL;
 	if (touch_button)
 		key_state[touch_button] = false;
+	if (touch_button_mask & (1u << VK_RBUTTON)) key_state[VK_RBUTTON] = false;
+	if (touch_button_mask & (1u << VK_MBUTTON)) key_state[VK_MBUTTON] = false;
 	key_state[VK_LBUTTON] = false;
 	touch_button = 0;
+	touch_button_mask = 0;
 	touch_next_transition = 0;
 	touch_position_valid = false;
 	// A canceled gesture must not synthesize a right-click when stale

@@ -45,31 +45,22 @@ static int current_global;
 		free(str);						\
 	}
 
+static bool struct_save_path_write(const char *path, const void *data, size_t size);
+
 int save_json(const char *filename, cJSON *json)
 {
-	char *path = savedir_path(filename);
-	FILE *f = file_open_utf8(path, "w");
-	if (!f) {
-		WARNING("Failed to open save file: %s: %s", display_utf0(filename), strerror(errno));
-		free(path);
-		return 0;
-	}
-	free(path);
-
 	char *str = cJSON_Print(json);
-
-	if (fwrite(str, strlen(str), 1, f) != 1) {
-		WARNING("Failed to write save file: %s", strerror(errno));
-		free(str);
+	if (!str) {
+		WARNING("Failed to serialize JSON save: %s", display_utf0(filename));
 		return 0;
 	}
-	if (fclose(f)) {
-		WARNING("Error writing save to file: %s: %s", display_utf0(filename), strerror(errno));
-		free(str);
-		return 0;
-	}
+	char *path = savedir_path(filename);
+	bool ok = struct_save_path_write(path, str, strlen(str));
+	free(path);
 	free(str);
-	return 1;
+	if (!ok)
+		WARNING("Failed to write JSON save: %s: %s", display_utf0(filename), strerror(errno));
+	return ok;
 }
 
 cJSON *load_json(const char *filename)
@@ -773,6 +764,21 @@ static bool struct_save_path_write(const char *path, const void *data, size_t si
 			remove_utf8(temp);
 	}
 	free(temp);
+	return ok;
+}
+
+bool backup_save_file(const char *filename)
+{
+	char *path = savedir_path(filename);
+	// Registered files need not exist yet on a first launch.
+	if (!file_exists(path)) { free(path); return true; }
+	size_t size;
+	uint8_t *data = file_read(path, &size);
+	if (!data) { free(path); return false; }
+	size_t len = strlen(path) + 5;
+	char *backup = xmalloc(len); snprintf(backup, len, "%s.bak", path);
+	bool ok = struct_save_path_write(backup, data, size);
+	free(backup); free(data); free(path);
 	return ok;
 }
 

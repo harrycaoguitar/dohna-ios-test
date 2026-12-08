@@ -107,6 +107,19 @@ int main(void)
 	assert(!key_is_down(VK_LBUTTON) && STAILQ_EMPTY(&touch_buttons));
 	batched_swipe(SDL_TOUCH_MOUSEID);
 	puts("PASS: canceled batched input leaves no stale motion and the next swipe works");
+	for (int order = 0; order < 2; order++) {
+		for (int i = 0; i < 4; i++) {
+			SDL_Event e = {.type = i < 2 ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP};
+			e.button.which = 0;
+			e.button.button = (i < 2 ? i : (i + order) % 2) % 2 ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+			e.button.state = i < 2 ? SDL_PRESSED : SDL_RELEASED;
+			e.button.x = 200; e.button.y = 200;
+			assert(SDL_PushEvent(&e) == 1); pump(); pump();
+			if (i == 2) assert(key_is_down(order ? VK_LBUTTON : VK_RBUTTON));
+		}
+		assert(!key_is_down(VK_LBUTTON) && !key_is_down(VK_RBUTTON) && !touch_button_mask);
+	}
+	puts("PASS: overlapping mouse buttons release independently in either order");
 	finger(SDL_FINGERDOWN, 1, .4f, .4f); finger(SDL_FINGERDOWN, 2, .5f, .4f);
 	finger(SDL_FINGERUP, 1, .5f, .4f); finger(SDL_FINGERUP, 0, .4f, .4f);
 	pump(); assert(key_is_down(VK_RBUTTON)); pump(); assert(!key_is_down(VK_RBUTTON));

@@ -30,7 +30,7 @@
 #include "parts_internal.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 24
+#define CURRENT_SAVE_VERSION 25
 
 // Old save data can store a layout box as this sprite type.
 #define LEGACY_SPRITE_LAYOUTBOX 12
@@ -1042,6 +1042,10 @@ static struct pe_msgwin *load_message_window(struct iarray_reader *r, int parts_
 {
 	if (!iarray_read(r)) return NULL;
 	struct pe_msgwin *mw = xcalloc(1, sizeof(*mw)); mw->parts_no = parts_no;
+	mw->text_origin_mode = PARTS_ALIGN_TOP_LEFT; mw->key_wait_no = -1;
+	mw->flat_name = string_ref(&EMPTY_STRING);
+	mw->key_wait_cg_name = string_ref(&EMPTY_STRING);
+	mw->key_wait_flat_name = string_ref(&EMPTY_STRING);
 	int *values[] = {&mw->text_no, &mw->area_x, &mw->area_y, &mw->area_w, &mw->area_h,
 		&mw->font_face, &mw->font_size, &mw->fr, &mw->fg, &mw->fb, &mw->er, &mw->eg, &mw->eb,
 		&mw->char_space, &mw->line_space, &mw->speed};
@@ -1113,6 +1117,16 @@ static void save_parts(struct iarray_writer *w, struct parts *parts)
 	iarray_write(w, parts->wheelable);
 	save_message_window(w, parts->msgwin);
 	iarray_write(w, parts->swipe_type);
+	if (parts->msgwin) {
+		struct pe_msgwin *mw = parts->msgwin;
+		const int extra[] = {mw->text_origin_mode, mw->key_wait_no, mw->key_wait_x,
+			mw->key_wait_y, mw->key_wait_z, mw->key_wait_start, mw->key_wait_count,
+			mw->key_wait_time, mw->flat_wait_frame, mw->key_wait_show};
+		for (unsigned i = 0; i < sizeof(extra)/sizeof(*extra); i++) iarray_write(w, extra[i]);
+		iarray_write_string(w, mw->flat_name);
+		iarray_write_string(w, mw->key_wait_cg_name);
+		iarray_write_string(w, mw->key_wait_flat_name);
+	}
 }
 
 static struct parts *load_parts(struct iarray_reader *r, int version)
@@ -1189,6 +1203,21 @@ static struct parts *load_parts(struct iarray_reader *r, int version)
 	if (version >= 22) parts->msgwin = load_message_window(r, no);
 	parts->swipe_type = version >= 24 ? iarray_read(r) : 0;
 	if (parts->swipe_type < 0 || parts->swipe_type > 4) r->error = 1;
+	if (parts->msgwin && version >= 25) {
+		struct pe_msgwin *mw = parts->msgwin;
+		int *extra[] = {&mw->text_origin_mode, &mw->key_wait_no, &mw->key_wait_x,
+			&mw->key_wait_y, &mw->key_wait_z, &mw->key_wait_start, &mw->key_wait_count,
+			&mw->key_wait_time, &mw->flat_wait_frame};
+		for (unsigned i = 0; i < sizeof(extra)/sizeof(*extra); i++) *extra[i] = iarray_read(r);
+		mw->key_wait_show = iarray_read(r);
+		free_string(mw->flat_name); mw->flat_name = iarray_read_string(r);
+		free_string(mw->key_wait_cg_name); mw->key_wait_cg_name = iarray_read_string(r);
+		free_string(mw->key_wait_flat_name); mw->key_wait_flat_name = iarray_read_string(r);
+		if (!parts_align_valid(mw->text_origin_mode) || mw->key_wait_no < -1 ||
+			mw->key_wait_no == no || (mw->key_wait_no > 0 && mw->key_wait_no == mw->text_no) ||
+			mw->key_wait_start < 0 || mw->key_wait_count < 0 || mw->key_wait_count > 10000 ||
+			mw->key_wait_time < 0 || mw->flat_wait_frame < 0) r->error = 1;
+	}
 
 	parts_list_resort(parts);
 	parts_component_dirty(parts);

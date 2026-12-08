@@ -1186,8 +1186,14 @@ void parts_release(int parts_no)
 		if (text && text != parts && text->sprites[0].type == PARTS_SPRITE_TEXT
 				&& (AIN_VERSION_GTE(ain, 14, 0) ? text->parent == parts : text->parent == parts->parent))
 			parts_release(text->no);
+		struct parts *key_wait = mw->key_wait_no > 0 ? parts_try_get(mw->key_wait_no) : NULL;
+		if (key_wait && key_wait != parts && key_wait->parent == parts)
+			parts_release(key_wait->no);
 		free_string(mw->text);
 		free_string(mw->cg_name);
+		free_string(mw->flat_name);
+		free_string(mw->key_wait_cg_name);
+		free_string(mw->key_wait_flat_name);
 		free(mw);
 	}
 	parts_layout_changed(parts);

@@ -522,6 +522,8 @@ static struct pe_msgwin *pe_get_msgwin(int parts_no, bool create)
 	struct pe_msgwin *mw = parts->msgwin = xcalloc(1, sizeof(*mw));
 	mw->parts_no = parts_no;
 	mw->text_no = -1;
+	mw->key_wait_no = -1;
+	mw->text_origin_mode = PARTS_ALIGN_TOP_LEFT;
 	mw->area_x = 180;
 	mw->area_y = 540;
 	mw->area_w = 920;
@@ -536,6 +538,9 @@ static struct pe_msgwin *pe_get_msgwin(int parts_no, bool create)
 	mw->fixed = true;
 	mw->text = string_ref(&EMPTY_STRING);
 	mw->cg_name = string_ref(&EMPTY_STRING);
+	mw->flat_name = string_ref(&EMPTY_STRING);
+	mw->key_wait_cg_name = string_ref(&EMPTY_STRING);
+	mw->key_wait_flat_name = string_ref(&EMPTY_STRING);
 	return mw;
 }
 
@@ -550,6 +555,7 @@ static void pe_msgwin_ensure_text_part(struct pe_msgwin *mw)
 		PE_SetShow(mw->text_no, true);
 		PE_SetPassCursor(mw->text_no, true);
 	}
+	PE_SetPartsOriginPosMode(mw->text_no, mw->text_origin_mode);
 	if (AIN_VERSION_GTE(ain, 14, 0)) {
 		// Message text is positioned in the window image, including its
 		// origin and inherited scale (the settings preview is 0.66 scale).
@@ -589,6 +595,8 @@ void PartsEngine_SetMessageWindowCGName(int no, struct string *name)
 	if (mw && name) {
 		free_string(mw->cg_name);
 		mw->cg_name = string_ref(name);
+		free_string(mw->flat_name);
+		mw->flat_name = string_ref(&EMPTY_STRING);
 	}
 	if (name && name->size > 0 && PE_SetPartsCG(no, name, 0, 1) && mw && mw->text_no > 0)
 		pe_msgwin_ensure_text_part(mw);
@@ -599,6 +607,140 @@ static struct string *PartsEngine_GetMessageWindowCGName(int no)
 	struct pe_msgwin *mw = pe_get_msgwin(no, false);
 	return (mw && mw->cg_name) ? string_ref(mw->cg_name) : string_ref(&EMPTY_STRING);
 }
+
+void PartsEngine_SetMessageWindowFlatName(int no, struct string *name)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (!mw || !name) return;
+	if (name->size && !PE_SetPartsFlat(no, name, 1)) return;
+	free_string(mw->flat_name); mw->flat_name = string_ref(name);
+	if (name->size) {
+		free_string(mw->cg_name); mw->cg_name = string_ref(&EMPTY_STRING);
+	}
+	if (mw->text_no > 0) pe_msgwin_ensure_text_part(mw);
+}
+
+static struct string *PartsEngine_GetMessageWindowFlatName(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	return string_ref(mw && mw->flat_name ? mw->flat_name : &EMPTY_STRING);
+}
+
+void PartsEngine_SetMessageWindowTextOriginPosMode(int no, int mode)
+{
+	if (!parts_align_valid(mode)) return;
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	mw->text_origin_mode = mode;
+	if (mw->text_no > 0) pe_msgwin_ensure_text_part(mw);
+}
+
+static int PartsEngine_GetMessageWindowTextOriginPosMode(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	return mw ? mw->text_origin_mode : PARTS_ALIGN_TOP_LEFT;
+}
+
+static int pe_msgwin_ensure_key_wait(struct pe_msgwin *mw)
+{
+	struct parts *child = parts_try_get(mw->key_wait_no);
+	if (!child || !child->parent || child->parent->no != mw->parts_no) {
+		mw->key_wait_no = PE_GetFreeNumber();
+		PE_SetComponentType(mw->key_wait_no, 10, 1);
+		PE_SetParentPartsNumber(mw->key_wait_no, mw->parts_no);
+		PE_SetPassCursor(mw->key_wait_no, true);
+		PE_SetClickable(mw->key_wait_no, false);
+	}
+	struct parts *window = parts_get(mw->parts_no);
+	struct parts_common *c = &window->sprites[window->state].common;
+	PE_SetPos(mw->key_wait_no, mw->key_wait_x + c->origin_offset.x,
+		mw->key_wait_y + c->origin_offset.y);
+	PE_SetZ(mw->key_wait_no, mw->key_wait_z);
+	PE_SetShow(mw->key_wait_no, mw->key_wait_show);
+	return mw->key_wait_no;
+}
+
+void PartsEngine_SetKeyWaitCGName(int no, struct string *name, int start, int count, int time)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (!name || start < 0 || count < 0 || time < 0) return;
+	int child = pe_msgwin_ensure_key_wait(mw);
+	if (name->size) {
+		bool ok = count > 0 ? PE_SetLoopCG(child, name, start, count, max(1, time), 1)
+			: PE_SetPartsCG(child, name, 0, 1);
+		if (!ok) return;
+	} else parts_sprite_reset(&parts_get(child)->sprites[0], PARTS_SPRITE_NONE);
+	free_string(mw->key_wait_cg_name); mw->key_wait_cg_name = string_ref(name);
+	free_string(mw->key_wait_flat_name); mw->key_wait_flat_name = string_ref(&EMPTY_STRING);
+	mw->key_wait_start = start; mw->key_wait_count = count; mw->key_wait_time = time;
+}
+
+static void PartsEngine_GetKeyWaitCGName(int no, struct string **name, int *start, int *count, int *time)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	if (*name) free_string(*name);
+	*name = string_ref(mw && mw->key_wait_cg_name ? mw->key_wait_cg_name : &EMPTY_STRING);
+	*start = mw ? mw->key_wait_start : 0; *count = mw ? mw->key_wait_count : 0;
+	*time = mw ? mw->key_wait_time : 0;
+}
+
+void PartsEngine_SetKeyWaitFlatName(int no, struct string *name)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	if (!name) return;
+	int child = pe_msgwin_ensure_key_wait(mw);
+	if (name->size && !PE_SetPartsFlat(child, name, 1)) return;
+	if (!name->size) parts_sprite_reset(&parts_get(child)->sprites[0], PARTS_SPRITE_NONE);
+	free_string(mw->key_wait_flat_name); mw->key_wait_flat_name = string_ref(name);
+	free_string(mw->key_wait_cg_name); mw->key_wait_cg_name = string_ref(&EMPTY_STRING);
+}
+
+static struct string *PartsEngine_GetKeyWaitFlatName(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false);
+	return string_ref(mw && mw->key_wait_flat_name ? mw->key_wait_flat_name : &EMPTY_STRING);
+}
+
+void PartsEngine_SetKeyWaitPos(int no, int x, int y, int z)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true);
+	mw->key_wait_x = x; mw->key_wait_y = y; mw->key_wait_z = z;
+	pe_msgwin_ensure_key_wait(mw);
+}
+
+static int PartsEngine_GetKeyWaitPosX(int no) { struct pe_msgwin *mw = pe_get_msgwin(no, false); return mw ? mw->key_wait_x : 0; }
+static int PartsEngine_GetKeyWaitPosY(int no) { struct pe_msgwin *mw = pe_get_msgwin(no, false); return mw ? mw->key_wait_y : 0; }
+static int PartsEngine_GetKeyWaitPosZ(int no) { struct pe_msgwin *mw = pe_get_msgwin(no, false); return mw ? mw->key_wait_z : 0; }
+
+void PartsEngine_SetKeyWaitShow(int no, bool show)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, true); mw->key_wait_show = show;
+	pe_msgwin_ensure_key_wait(mw);
+}
+
+static bool PartsEngine_IsKeyWaitShow(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false); return mw && mw->key_wait_show;
+}
+
+static void PartsEngine_SetMessageWindowFlatShowWaitFrameNumber(int no, int frame)
+{
+	pe_get_msgwin(no, true)->flat_wait_frame = max(0, frame);
+}
+
+static int PartsEngine_GetMessageWindowFlatShowWaitFrameNumber(int no)
+{
+	struct pe_msgwin *mw = pe_get_msgwin(no, false); return mw ? mw->flat_wait_frame : 0;
+}
+
+static bool PartsEngine_IsOverMessageWindowFlatShowWaitFrame(int no)
+{
+	struct parts *p = parts_try_get(no);
+	return !p || p->sprites[0].type != PARTS_SPRITE_FLAT ||
+		PE_GetPartsFlatCurrentFrameNumber(no, 1) >= PartsEngine_GetMessageWindowFlatShowWaitFrameNumber(no);
+}
+
+static bool PartsEngine_BackMessageWindowFlatBeginFrame(int no) { return PE_BackPartsFlatBeginFrame(no, 1); }
+static bool PartsEngine_StepMessageWindowFlatFinalFrame(int no) { return PE_StepPartsFlatFinalFrame(no, 1); }
 
 void PartsEngine_SetMessageWindowTextArea(int no, int x, int y, int w, int h)
 {
@@ -1089,8 +1231,27 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(SetMessageWindowActive, PartsEngine_SetMessageWindowActive),
 	    HLL_EXPORT(SetMessageWindowCGName, PartsEngine_SetMessageWindowCGName),
 	    HLL_EXPORT(GetMessageWindowCGName, PartsEngine_GetMessageWindowCGName),
+	    HLL_EXPORT(SetMessageWindowFlatName, PartsEngine_SetMessageWindowFlatName),
+	    HLL_EXPORT(GetMessageWindowFlatName, PartsEngine_GetMessageWindowFlatName),
+	    HLL_EXPORT(SetMessageWindowFlatShowWaitFrameNumber, PartsEngine_SetMessageWindowFlatShowWaitFrameNumber),
+	    HLL_EXPORT(GetMessageWindowFlatShowWaitFrameNumber, PartsEngine_GetMessageWindowFlatShowWaitFrameNumber),
+	    HLL_EXPORT(IsOverMessageWindowFlatShowWaitFrame, PartsEngine_IsOverMessageWindowFlatShowWaitFrame),
+	    HLL_EXPORT(BackMessageWindowFlatBeginFrame, PartsEngine_BackMessageWindowFlatBeginFrame),
+	    HLL_EXPORT(StepMessageWindowFlatFinalFrame, PartsEngine_StepMessageWindowFlatFinalFrame),
+	    HLL_EXPORT(SetKeyWaitCGName, PartsEngine_SetKeyWaitCGName),
+	    HLL_EXPORT(GetKeyWaitCGName, PartsEngine_GetKeyWaitCGName),
+	    HLL_EXPORT(SetKeyWaitFlatName, PartsEngine_SetKeyWaitFlatName),
+	    HLL_EXPORT(GetKeyWaitFlatName, PartsEngine_GetKeyWaitFlatName),
+	    HLL_EXPORT(SetKeyWaitPos, PartsEngine_SetKeyWaitPos),
+	    HLL_EXPORT(GetKeyWaitPosX, PartsEngine_GetKeyWaitPosX),
+	    HLL_EXPORT(GetKeyWaitPosY, PartsEngine_GetKeyWaitPosY),
+	    HLL_EXPORT(GetKeyWaitPosZ, PartsEngine_GetKeyWaitPosZ),
+	    HLL_EXPORT(SetKeyWaitShow, PartsEngine_SetKeyWaitShow),
+	    HLL_EXPORT(IsKeyWaitShow, PartsEngine_IsKeyWaitShow),
 	    HLL_EXPORT(SetMessageWindowTextArea, PartsEngine_SetMessageWindowTextArea),
 	    HLL_EXPORT(GetMessageWindowTextArea, PartsEngine_GetMessageWindowTextArea),
+	    HLL_EXPORT(SetMessageWindowTextOriginPosMode, PartsEngine_SetMessageWindowTextOriginPosMode),
+	    HLL_EXPORT(GetMessageWindowTextOriginPosMode, PartsEngine_GetMessageWindowTextOriginPosMode),
 	    HLL_EXPORT(SetMessageWindowTextFont, PartsEngine_SetMessageWindowTextFont),
 	    HLL_EXPORT(GetMessageWindowTextFont, PartsEngine_GetMessageWindowTextFont),
 	    HLL_EXPORT(SetMessageWindowTextSpace, PartsEngine_SetMessageWindowTextSpace),

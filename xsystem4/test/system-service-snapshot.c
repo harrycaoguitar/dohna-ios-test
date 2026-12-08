@@ -232,6 +232,21 @@ int main(int argc, char **argv)
 		assert(snapshot(LOAD, buffer));
 		assert(snapshot(SAVE, buffer));
 	}
+	const char *backup_file = "test-backup-registry.asd";
+	char *backup_path = savedir_path(backup_file);
+	FILE *file = file_open_utf8(backup_path, "wb"); assert(file);
+	const uint8_t payload[] = {0, 255, 13, 10, 42};
+	assert(fwrite(payload, 1, sizeof(payload), file) == sizeof(payload) && !fclose(file));
+	struct string *backup_name = cstr_to_string(backup_file);
+	SystemService_AddBackupSaveFileName(backup_name); SystemService_AddBackupSaveFileName(backup_name);
+	free_string(backup_name); assert(nr_backup_save_names == 1);
+	SystemService_BackupSaveFile();
+	char backup_copy[4096]; snprintf(backup_copy, sizeof(backup_copy), "%s.bak", backup_path);
+	size_t bytes; uint8_t *copy = file_read(backup_copy, &bytes);
+	assert(copy && bytes == sizeof(payload) && !memcmp(copy, payload, bytes)); free(copy);
+	assert(!remove_utf8(backup_path) && !remove_utf8(backup_copy)); free(backup_path);
+	SystemService_ModuleFini(); assert(!backup_save_names && !nr_backup_save_names);
+	puts("PASS: backup registry deduplicates, owns names, creates exact binary backups and cleans up");
 	clear_state();
 	heap_unref(buffer);
 	heap_unref(output);
