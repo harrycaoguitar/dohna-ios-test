@@ -28,6 +28,7 @@
 #include "system4/zlib.h"
 
 #include "hll.h"
+#include "savedata.h"
 #include "xsystem4.h"
 
 /*
@@ -75,15 +76,10 @@ static int compare_string(const void *a, const void *b) {
     return strcmp(*(const char **)a, *(const char **)b);
 }
 
-static void write_register(unsigned handle)
+static bool write_register(unsigned handle)
 {
 	struct passregister *reg = registers + handle;
-
-	FILE *f = file_open_utf8(reg->filename, "wb");
-	if (!f) {
-		WARNING("Failed to open PassRegister file: %s: %s", display_utf0(reg->filename), strerror(errno));
-		return;
-	}
+	bool ok = false;
 
 	struct buffer buf;
 	buffer_init(&buf, NULL, 0);
@@ -108,17 +104,18 @@ static void write_register(unsigned handle)
 	uint8_t header[PSR_HEADER_SIZE] = {'P', 'S', 'R', 0, 0, 0, 0, 0};
 	LittleEndian_putDW(header, 8, raw_size);
 	LittleEndian_putDW(header, 12, compressed_size);
-	if (fwrite(header, sizeof(header), 1, f) != 1 || fwrite(compressed, compressed_size, 1, f) != 1) {
+	uint8_t *file = xmalloc(PSR_HEADER_SIZE + compressed_size);
+	memcpy(file, header, PSR_HEADER_SIZE);
+	memcpy(file + PSR_HEADER_SIZE, compressed, compressed_size);
+	ok = save_file_atomic(reg->filename, file, PSR_HEADER_SIZE + compressed_size);
+	free(file);
+	if (!ok) {
 		WARNING("Failed to write PassRegister file: %s: %s", display_utf0(reg->filename), strerror(errno));
-		goto end;
 	}
 end:
 	free(compressed);
 	free(buf.buf);
-	if (fclose(f)) {
-		WARNING("Error writing to save file: %s: %s", display_utf0(reg->filename), strerror(errno));
-		goto end;
-	}
+	return ok;
 }
 
 static cJSON *_type_check(const char *file, const char *func, int line, int type, cJSON *json)
@@ -130,25 +127,41 @@ static cJSON *_type_check(const char *file, const char *func, int line, int type
 
 #define type_check(type, json) _type_check(__FILE__, __func__, __LINE__, type, json)
 
-static void read_register_psr(struct passregister *reg, uint8_t *data, size_t data_len)
+static bool read_register_psr(struct passregister *reg, const uint8_t *data, size_t data_len)
 {
+	if (data_len < PSR_HEADER_SIZE || memcmp(data, "PSR\0", 4))
+		return false;
 	int version = LittleEndian_getDW(data, 4);
 	if (version != 0) {
 		WARNING("Unexpected PassRegister version %d", version);
-		return;
+		return false;
 	}
 	size_t raw_size = LittleEndian_getDW(data, 8);
 	size_t compressed_size = LittleEndian_getDW(data, 12);
-	if (PSR_HEADER_SIZE + compressed_size != data_len) {
+	if (raw_size < 8 || raw_size > 16 * 1024 * 1024 || compressed_size != data_len - PSR_HEADER_SIZE) {
 		WARNING("Broken PassRegister file");
-		return;
+		return false;
 	}
 	uint8_t *raw = xmalloc(raw_size);
 	if (!zlib_decompress_exact(raw, raw_size, data + PSR_HEADER_SIZE, compressed_size)) {
 		WARNING("PassRegister: failed to uncompress");
 		free(raw);
-		return;
+		return false;
 	}
+
+	// Check counts and terminators before buffer helpers or allocations consume them.
+	size_t nr_integers = LittleEndian_getDW(raw, 0);
+	if (nr_integers > (raw_size - 8) / 4) goto invalid;
+	size_t pos = 4 + nr_integers * 4;
+	size_t nr_strings = LittleEndian_getDW(raw, pos);
+	pos += 4;
+	if (nr_strings > raw_size - pos) goto invalid;
+	for (size_t i = 0; i < nr_strings; i++) {
+		const uint8_t *end = memchr(raw + pos, 0, raw_size - pos);
+		if (!end) goto invalid;
+		pos = end - raw + 1;
+	}
+	if (pos != raw_size) goto invalid;
 
 	struct buffer buf;
 	buffer_init(&buf, raw, raw_size);
@@ -164,6 +177,11 @@ static void read_register_psr(struct passregister *reg, uint8_t *data, size_t da
 	}
 
 	free(raw);
+	return true;
+invalid:
+	WARNING("Invalid PassRegister records");
+	free(raw);
+	return false;
 }
 
 static void read_register_json(struct passregister *reg, char *data)
@@ -189,19 +207,93 @@ static void read_register_json(struct passregister *reg, char *data)
 	cJSON_Delete(obj);
 }
 
-static void read_register(unsigned handle, const char *filename)
+static void clear_register(struct passregister *reg)
+{
+	free(reg->filename);
+	free(reg->integers);
+	for (size_t i = 0; i < reg->nr_strings; i++) free(reg->strings[i]);
+	free(reg->strings);
+	memset(reg, 0, sizeof(*reg));
+}
+
+static bool import_cg_unlocks(unsigned handle)
+{
+	const char *source = getenv("XSYSTEM4_CG_UNLOCK_FILE");
+	if (!source || !*source) return true;
+	off_t file_len = file_size(source);
+	if (file_len < PSR_HEADER_SIZE || file_len > 16 * 1024 * 1024) return false;
+	size_t size;
+	uint8_t *data = file_read(source, &size);
+	if (!data) return false;
+	struct passregister seed = {0};
+	bool valid = read_register_psr(&seed, data, size);
+	free(data);
+	if (!valid) return false;
+
+	struct passregister *reg = registers + handle;
+	qsort(seed.strings, seed.nr_strings, sizeof(char *), compare_string);
+	size_t added = 0;
+	for (size_t i = 0; i < seed.nr_strings; i++) {
+		if (!bsearch(&seed.strings[i], reg->strings, reg->nr_strings, sizeof(char *), compare_string)
+				&& (i == 0 || strcmp(seed.strings[i - 1], seed.strings[i]))) added++;
+	}
+	if (!added) {
+		clear_register(&seed);
+		return true;
+	}
+
+	// Retain the player's exact pre-import file before replacing it atomically.
+	char *backup = xmalloc(strlen(reg->filename) + 32);
+	sprintf(backup, "%s.before-cg-unlock.bak", reg->filename);
+	bool ok = !file_exists(reg->filename) || file_exists(backup) || file_copy(reg->filename, backup);
+	free(backup);
+	if (!ok) { clear_register(&seed); return false; }
+
+	size_t original_count = reg->nr_strings;
+	char **combined = xmalloc((original_count + added) * sizeof(char *));
+	if (original_count) memcpy(combined, reg->strings, original_count * sizeof(char *));
+	size_t count = original_count;
+	for (size_t i = 0; i < seed.nr_strings; i++) {
+		if (!bsearch(&seed.strings[i], reg->strings, original_count, sizeof(char *), compare_string)
+				&& (i == 0 || strcmp(seed.strings[i - 1], seed.strings[i])))
+			combined[count++] = strdup(seed.strings[i]);
+	}
+	char **original = reg->strings;
+	reg->strings = combined;
+	reg->nr_strings = count;
+	qsort(reg->strings, count, sizeof(char *), compare_string);
+	ok = write_register(handle);
+	if (ok) {
+		free(original);
+		NOTICE("CG unlock import: added %zu keys; total %zu", added, count);
+	} else {
+		// Keep memory and disk consistent if the commit fails.
+		for (size_t i = 0; i < count; i++) {
+			bool retained = false;
+			for (size_t j = 0; j < original_count; j++)
+				if (combined[i] == original[j]) { retained = true; break; }
+			if (!retained) free(combined[i]);
+		}
+		free(combined);
+		reg->strings = original;
+		reg->nr_strings = original_count;
+	}
+	clear_register(&seed);
+	return ok;
+}
+
+static bool read_register(unsigned handle, const char *filename)
 {
 	struct passregister *reg = registers + handle;
-	free(reg->filename);
+	clear_register(reg);
 	reg->filename = savedir_path(filename);
 
 	size_t data_len;
 	char *data = file_read(reg->filename, &data_len);
-	if (!data)
-		return;
-	if (!memcmp(data, "PSR", 4)) {
-		read_register_psr(reg, (uint8_t *)data, data_len);
-	} else {
+	if (data && data_len >= 3 && !memcmp(data, "PSR", 3)) {
+		if (!read_register_psr(reg, (uint8_t *)data, data_len))
+			WARNING("Could not read PassRegister file: %s", display_utf0(reg->filename));
+	} else if (data && data_len) {
 		// JSON format created by old versions of xsystem4
 		read_register_json(reg, data);
 	}
@@ -210,6 +302,7 @@ static void read_register(unsigned handle, const char *filename)
 	// Make sure the arrays are sorted.
 	qsort(reg->integers, reg->nr_integers, sizeof(int), compare_int);
 	qsort(reg->strings, reg->nr_strings, sizeof(char*), compare_string);
+	return strcmp(filename, "AFCGMode.asd") || import_cg_unlocks(handle);
 }
 
 static bool PassRegister_SetFileName(int handle, struct string *filename)
@@ -220,8 +313,7 @@ static bool PassRegister_SetFileName(int handle, struct string *filename)
 		registers = xrealloc_array(registers, nr_registers, handle+1, sizeof(struct passregister));
 		nr_registers = handle+1;
 	}
-	read_register(handle, filename->text);
-	return true;
+	return read_register(handle, filename->text);
 }
 
 static int *find_number(int handle, int n)

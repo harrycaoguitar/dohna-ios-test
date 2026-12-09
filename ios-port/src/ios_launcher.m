@@ -117,6 +117,16 @@ int SDL_main(int argc, char *argv[]) {
             return 0;
         }
 
+        // Merge only CG unlock keys. Story slots and Collection.asd stay independent.
+        NSString *cgUnlock = [resDir stringByAppendingPathComponent:@"default-saves/AFCGMode.asd"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:cgUnlock]) {
+            cgUnlock = [gameDir stringByAppendingPathComponent:@"UnlockData/AFCGMode.asd"];
+        }
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[gameDir stringByAppendingPathComponent:@"dohnadohna.ain"]]
+                && [[NSFileManager defaultManager] fileExistsAtPath:cgUnlock]) {
+            setenv("XSYSTEM4_CG_UNLOCK_FILE", cgUnlock.UTF8String, 1);
+        }
+
         // 切换工作目录到游戏目录，确保相对路径资源（Data/Shader.slk, Movie/Op.apeg）可被正确定位
         chdir(gameDir.UTF8String);
         printf("[iOS Launcher] Launching xsystem4 in: %s\n", gameDir.UTF8String);

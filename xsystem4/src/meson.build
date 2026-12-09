@@ -247,6 +247,20 @@ engine = executable('xsystem4', xsystem4,
            install : true)
 
 if not meson.is_cross_build()
+    passregister_objects = []
+    first_source = true
+    foreach source : xsystem4
+        if first_source
+            first_source = false
+        elif source != 'hll/PassRegister.c' and source != 'system4.c'
+            passregister_objects += engine.extract_objects(source)
+        endif
+    endforeach
+    test('passregister-import', executable('test-passregister-import',
+            ['../test/passregister-import.c', '../test/engine-runtime.c', version_h],
+            objects : passregister_objects, dependencies : xsystem4_deps,
+            include_directories : incdir, c_args : ['-UNDEBUG', '-Wno-unused-parameter'],
+            link_args : static_link_args, win_subsystem : 'console'))
     archive_prefix_objects = []
     first_source = true
     foreach source : xsystem4

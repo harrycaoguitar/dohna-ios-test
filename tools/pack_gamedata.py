@@ -5,6 +5,8 @@
 import os
 import shutil
 import sys
+import struct
+import zlib
 
 SRC_DIR = r"d:\游戏移植\WESFGDSGDRGDR1\WESFGDSGDRGDR"
 DST_DIR = r"d:\游戏移植\GameData_iPad"
@@ -24,6 +26,46 @@ REQUIRED_DIRS = [
     "Data",
     "Movie",
 ]
+
+def copy_cg_unlock(src_dir, dst_dir, dry_run=False):
+    """Ship the CG seed separately from player saves; the launcher merges its keys."""
+    src = os.path.join(src_dir, "官方中文版适用全CG存档", "AFCGMode.asd")
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"缺少 CG 解锁记录: {src}")
+    with open(src, "rb") as f:
+        data = f.read()
+    if len(data) < 16 or data[:4] != b"PSR\0":
+        raise ValueError(f"CG 解锁记录格式错误: {src}")
+    version, raw_size, compressed_size = struct.unpack_from("<III", data, 4)
+    raw = zlib.decompress(data[16:])
+    if version != 0 or len(raw) != raw_size or len(data) != 16 + compressed_size:
+        raise ValueError(f"CG 解锁记录长度错误: {src}")
+    nr_integers, = struct.unpack_from("<I", raw)
+    offset = 4 + nr_integers * 4
+    nr_strings, = struct.unpack_from("<I", raw, offset)
+    strings = raw[offset + 4:].split(b"\0")
+    if strings[-1] != b"" or len(strings) != nr_strings + 1:
+        raise ValueError(f"CG 解锁记录内容错误: {src}")
+    keys = set(strings[:-1])
+    # The supplied 2021 collection misses this image in the current Chinese AIN.
+    # Confirm the real registration name exists before supplementing the old seed.
+    with open(os.path.join(src_dir, "dohnadohna.ain"), "rb") as f:
+        ain = zlib.decompress(f.read()[16:])
+    for name in ("事件／败北／菊千代",):
+        key = name.encode("gbk")
+        if key not in ain:
+            raise ValueError(f"游戏版本不匹配，缺少 CG 注册名: {name}")
+        keys.add(key)
+    payload = raw[:offset] + struct.pack("<I", len(keys)) + b"".join(k + b"\0" for k in sorted(keys))
+    compressed = zlib.compress(payload, 9)
+    data = b"PSR\0" + struct.pack("<III", 0, len(payload), len(compressed)) + compressed
+    if not dry_run:
+        dest = os.path.join(dst_dir, "UnlockData")
+        os.makedirs(dest, exist_ok=True)
+        with open(os.path.join(dest, "AFCGMode.asd"), "wb") as f:
+            f.write(data)
+    print("  [解锁] UnlockData/AFCGMode.asd（仅合并 CG，不覆盖游戏进度）")
+    return len(data)
 
 def main():
     dry_run = "--dry-run" in sys.argv
@@ -61,6 +103,8 @@ def main():
             if os.path.exists(dst):
                 shutil.rmtree(dst)
             shutil.copytree(src, dst)
+
+    total_bytes += copy_cg_unlock(SRC_DIR, DST_DIR, dry_run)
 
     # 写入 xsystem4 配置文件（指定中文 GBK 编码与字体）
     ini_path = os.path.join(DST_DIR, "xsystem4.ini")

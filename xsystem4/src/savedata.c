@@ -768,6 +768,11 @@ static bool struct_save_path_write(const char *path, const void *data, size_t si
 	return ok;
 }
 
+bool save_file_atomic(const char *path, const void *data, size_t size)
+{
+	return struct_save_path_write(path, data, size);
+}
+
 bool backup_save_file(const char *filename)
 {
 	char *path = savedir_path(filename);
