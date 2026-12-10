@@ -51,13 +51,20 @@ int main(int argc, char **argv)
 	uint8_t *backup = file_read(backup_path, &backup_size);
 	assert(current && seed && current_size == seed_size && !memcmp(current, seed, seed_size));
 	assert(backup && backup_size == sizeof(old) - 1 && !memcmp(backup, old, backup_size));
-	free(current); free(seed); free(backup);
+	free(current); free(backup);
 	static const char modified[] = "later-player-data";
 	assert(file_write(save_path, (uint8_t *)modified, sizeof(modified) - 1));
 	assert(import_replay_collection_seed());
 	current = file_read(save_path, &current_size);
-	assert(current && current_size == sizeof(modified) - 1 && !memcmp(current, modified, current_size));
+	assert(current && current_size == seed_size && !memcmp(current, seed, current_size));
 	free(current);
+	// The marker already exists, but a game-written locked catalogue is repaired.
+	assert(import_replay_collection_seed());
+	current = file_read(save_path, &current_size);
+	assert(current && current_size == seed_size && !memcmp(current, seed, current_size));
+	backup = file_read(backup_path, &backup_size);
+	assert(backup && backup_size == sizeof(old) - 1 && !memcmp(backup, old, backup_size));
+	free(current); free(backup);
 	char missing_dir[4096];
 	assert(snprintf(missing_dir, sizeof(missing_dir), "%s/missing-seed", save_dir) < (int)sizeof(missing_dir));
 	config.save_dir = missing_dir;
@@ -69,8 +76,8 @@ int main(int argc, char **argv)
 	current = file_read(missing_path, &current_size);
 	assert(current && current_size == sizeof(modified) - 1 && !memcmp(current, modified, current_size));
 	free(current);
-	free(missing_path);
+	free(missing_path); free(seed);
 	free(save_path); free(backup_path); free(marker_path);
-	puts("PASS: valid GD v9 Collection seed installs atomically, keeps exact backup, is idempotent and rejects missing seeds without touching player data");
+	puts("PASS: valid GD v9 seed restores after marker-present save rewrites, keeps first backup, is idempotent and rejects missing seeds without touching data");
 	return 0;
 }

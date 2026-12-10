@@ -1617,7 +1617,10 @@ bool import_replay_collection_seed(void)
     char *path = savedir_path("Collection.asd");
     char *marker = xmalloc(strlen(path) + sizeof(".replay-unlock-v1"));
     sprintf(marker, "%s.replay-unlock-v1", path);
-    if (file_exists(marker) && file_exists(path)) { free(path); free(marker); return true; }
+    bool marked = file_exists(marker);
+    // The game rewrites Collection.asd as replay progress changes. A one-time
+    // marker must not prevent restoring the bundled all-unlocked catalogue
+    // after such a write. The first pre-import copy remains the rollback point.
 
     off_t seed_size = file_size(seed_path);
     size_t size = 0;
@@ -1665,7 +1668,7 @@ bool import_replay_collection_seed(void)
         if (ok) ok = save_file_atomic(path, source, size);
         if (ok) NOTICE("Installed complete replay Collection.asd; previous file retained in .before-replay-unlock.bak");
     }
-    if (ok) {
+    if (ok && !marked) {
         static const char imported[] = "replay-unlock-v1\n";
         ok = save_file_atomic(marker, imported, sizeof(imported) - 1);
     }
