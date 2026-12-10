@@ -35,6 +35,7 @@
 #include "system4/utfsjis.h"
 
 #include "xsystem4.h"
+#include "savedata.h"
 #include "asset_manager.h"
 #include "debugger.h"
 #include "gfx/gfx.h"
@@ -669,6 +670,8 @@ int main(int argc, char *argv[])
 	}
 
 	mkdir_p(config.save_dir);
+	if (!import_replay_collection_seed())
+		WARNING("Could not install replay unlock records; existing saves were retained");
 	apply_game_specific_hacks(ain);
 	if (config.msgskip_delay)
 		set_msgskip_delay(ain, config.msgskip_delay);

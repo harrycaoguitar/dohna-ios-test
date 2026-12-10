@@ -126,6 +126,11 @@ int SDL_main(int argc, char *argv[]) {
                 && [[NSFileManager defaultManager] fileExistsAtPath:cgUnlock]) {
             setenv("XSYSTEM4_CG_UNLOCK_FILE", cgUnlock.UTF8String, 1);
         }
+        NSString *replayUnlock = [resDir stringByAppendingPathComponent:@"default-saves/Collection.asd"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[gameDir stringByAppendingPathComponent:@"dohnadohna.ain"]]
+                && [[NSFileManager defaultManager] fileExistsAtPath:replayUnlock]) {
+            setenv("XSYSTEM4_REPLAY_UNLOCK_FILE", replayUnlock.UTF8String, 1);
+        }
 
         // 切换工作目录到游戏目录，确保相对路径资源（Data/Shader.slk, Movie/Op.apeg）可被正确定位
         chdir(gameDir.UTF8String);

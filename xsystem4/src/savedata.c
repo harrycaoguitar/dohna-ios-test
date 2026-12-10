@@ -1610,6 +1610,69 @@ static bool original9_load(const char *path, const struct page *roots)
     return ok;
 }
 
+bool import_replay_collection_seed(void)
+{
+    const char *seed_path = getenv("XSYSTEM4_REPLAY_UNLOCK_FILE");
+    if (!seed_path || !*seed_path) return true;
+    char *path = savedir_path("Collection.asd");
+    char *marker = xmalloc(strlen(path) + sizeof(".replay-unlock-v1"));
+    sprintf(marker, "%s.replay-unlock-v1", path);
+    if (file_exists(marker) && file_exists(path)) { free(path); free(marker); return true; }
+
+    off_t seed_size = file_size(seed_path);
+    size_t size = 0;
+    uint8_t *source = seed_size >= 8 && seed_size <= STRUCT_SAVE_MAX ? file_read(seed_path, &size) : NULL;
+    if (!source || size != (size_t)seed_size || memcmp(source, "GD\x01\x01", 4)
+            || LittleEndian_getDW(source, 4) > STRUCT_SAVE_MAX) {
+        free(source); free(path); free(marker); return false;
+    }
+    enum savefile_error error;
+    struct savefile *container = savefile_read(seed_path, &error);
+    struct gsave *parsed = xcalloc(1, sizeof(*parsed));
+    bool valid = container && original9_parse(container->buf, container->len, parsed)
+        && parsed->nr_ain_globals == 1 && parsed->nr_globals > 0
+        && parsed->globals[0].type == AIN_STRUCT;
+    if (valid) {
+        int id = parsed->globals[0].value;
+        valid = id >= 0 && id < parsed->nr_records;
+        if (valid) {
+            int type = parsed->records[id].struct_index;
+            valid = type >= 0 && type < parsed->nr_struct_defs
+                && !strcmp(parsed->struct_defs[type].name, "Collection");
+        }
+    }
+    // The parser may have stopped before allocating a counted array/definition.
+    for (int i=0; parsed->arrays && i<parsed->nr_arrays; i++)
+        if (!parsed->arrays[i].flat_arrays) parsed->arrays[i].nr_flat_arrays=0;
+    for (int i=0; parsed->struct_defs && i<parsed->nr_struct_defs; i++)
+        if (!parsed->struct_defs[i].fields) parsed->struct_defs[i].nr_fields=0;
+    gsave_free(parsed);
+    if (container) savefile_free(container);
+    if (!valid) { free(source); free(path); free(marker); return false; }
+
+    size_t old_size = 0;
+    uint8_t *old = file_read(path, &old_size);
+    bool same = old && old_size == size && !memcmp(old, source, size);
+    free(old);
+    bool ok = true;
+    if (!same) {
+        if (file_exists(path)) {
+            char *backup = xmalloc(strlen(path) + sizeof(".before-replay-unlock.bak"));
+            sprintf(backup, "%s.before-replay-unlock.bak", path);
+            ok = file_exists(backup) || file_copy(path, backup);
+            free(backup);
+        }
+        if (ok) ok = save_file_atomic(path, source, size);
+        if (ok) NOTICE("Installed complete replay Collection.asd; previous file retained in .before-replay-unlock.bak");
+    }
+    if (ok) {
+        static const char imported[] = "replay-unlock-v1\n";
+        ok = save_file_atomic(marker, imported, sizeof(imported) - 1);
+    }
+    free(source); free(path); free(marker);
+    return ok;
+}
+
 bool struct_save_file(const char *filename, const struct page *roots, bool save_folder, bool load)
 {
 	if (!*filename || !struct_save_valid_list(roots))

@@ -32,6 +32,9 @@ def copy_cg_unlock(src_dir, dst_dir, dry_run=False):
     src = os.path.join(src_dir, "官方中文版适用全CG存档", "AFCGMode.asd")
     if not os.path.isfile(src):
         raise FileNotFoundError(f"缺少 CG 解锁记录: {src}")
+    replay_src = os.path.join(src_dir, "官方中文版适用全CG存档", "Collection.asd")
+    if not os.path.isfile(replay_src):
+        raise FileNotFoundError(f"缺少回想解锁记录: {replay_src}")
     with open(src, "rb") as f:
         data = f.read()
     if len(data) < 16 or data[:4] != b"PSR\0":
@@ -64,8 +67,15 @@ def copy_cg_unlock(src_dir, dst_dir, dry_run=False):
         os.makedirs(dest, exist_ok=True)
         with open(os.path.join(dest, "AFCGMode.asd"), "wb") as f:
             f.write(data)
+        with open(replay_src, "rb") as f:
+            replay_data = f.read()
+        if len(replay_data) < 8 or replay_data[:4] != b"GD\x01\x01":
+            raise ValueError(f"回想解锁记录格式错误: {replay_src}")
+        replay_dest = os.path.join(dst_dir, "UnlockData", "Collection.asd")
+        shutil.copy2(replay_src, replay_dest)
     print("  [解锁] UnlockData/AFCGMode.asd（仅合并 CG，不覆盖游戏进度）")
-    return len(data)
+    print("  [解锁] UnlockData/Collection.asd（首次回想读取时备份原记录并启用完整条目）")
+    return len(data) + os.path.getsize(replay_src)
 
 def main():
     dry_run = "--dry-run" in sys.argv
