@@ -197,7 +197,6 @@ jobs:
           cp -R xsystem4/shaders/* "$APP_DIR/shaders/"
           cp -R xsystem4/fonts/* "$APP_DIR/fonts/"
           cp -R ios-port/default-saves/* "$APP_DIR/default-saves/"
-          cp GameData_iPad/UnlockData/AFCGMode.asd "$APP_DIR/default-saves/AFCGMode.asd"
           cp build-ios/src/xsystem4 "$APP_DIR/xsystem4-ipad"
           chmod +x "$APP_DIR/xsystem4-ipad"
 
